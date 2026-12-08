@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -58,7 +59,7 @@ func kdcExchange(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout ti
 	}
 
 	var header [4]byte
-	if _, err = utils.ReadFull(conn, header[:]); err != nil {
+	if _, err = io.ReadFull(conn, header[:]); err != nil {
 		return nil, err
 	}
 
@@ -68,7 +69,7 @@ func kdcExchange(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout ti
 	}
 
 	response := make([]byte, size)
-	if _, err = utils.ReadFull(conn, response); err != nil {
+	if _, err = io.ReadFull(conn, response); err != nil {
 		return nil, err
 	}
 	return response, nil

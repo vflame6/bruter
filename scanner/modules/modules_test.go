@@ -1,6 +1,8 @@
 package modules
 
 import (
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -17,6 +19,27 @@ func TestModuleRegistryEntriesAreRunnable(t *testing.T) {
 			if module.Handler == nil {
 				t.Fatal("Handler is nil")
 			}
+			// The help line is the command's description, and it states the
+			// port in prose: keep that in step with the port actually used.
+			if !strings.Contains(module.Help, "port "+strconv.Itoa(module.DefaultPort)) {
+				t.Errorf("Help = %q, want it to name the default port as %q", module.Help, "port "+strconv.Itoa(module.DefaultPort))
+			}
 		})
+	}
+}
+
+func TestNamesListsEveryModuleSorted(t *testing.T) {
+	names := Names()
+
+	if len(names) != len(Modules) {
+		t.Fatalf("Names() has %d entries, the registry has %d", len(names), len(Modules))
+	}
+	if !slices.IsSorted(names) {
+		t.Errorf("Names() is not sorted: %v", names)
+	}
+	for _, name := range names {
+		if _, ok := Modules[name]; !ok {
+			t.Errorf("Names() lists %q, which is not registered", name)
+		}
 	}
 }

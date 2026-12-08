@@ -83,7 +83,8 @@ var (
 
 	// service filter
 	serviceFilterFlag = app.Flag("service", "Filter services in 'all' mode (comma-separated, e.g. ftp,ssh,smb)").Short('s').Default("").String()
-	listServicesFlag  = app.Flag("list-services", "List all supported services and exit").Short('L').Default("false").Bool()
+	// Detected by name in ParseArgs, because it has to work without a command.
+	_ = app.Flag("list-services", "List all supported services and exit").Short('L').Default("false").Bool()
 
 	// output options
 	quietFlag   = app.Flag("quiet", "Enable quiet mode, print results only").Short('q').Default("false").Bool()
@@ -91,81 +92,6 @@ var (
 	verboseFlag = app.Flag("verbose", "Enable verbose mode, log every attempt with timestamp").Short('v').Default("false").Bool()
 	jsonFlag    = app.Flag("json", "Output results as JSONL (one JSON object per line)").Short('j').Default("false").Bool()
 	outputFlag  = app.Flag("output", "Filename to write output in raw format").Short('o').Default("").String()
-
-	// available modules (alphabetical)
-	allCommand           = app.Command("all", "Auto-detect modules from scan file (requires -n)")
-	amqpCommand          = app.Command("amqp", "AMQP module (port 5672)")
-	asteriskCommand      = app.Command("asterisk", "Asterisk Manager Interface module (port 5038)")
-	cassandraCommand     = app.Command("cassandra", "Apache Cassandra CQL module (port 9042)")
-	ciscoCommand         = app.Command("cisco", "Cisco IOS Telnet module (port 23)")
-	ciscoEnableCommand   = app.Command("cisco-enable", "Cisco IOS enable-mode password module (port 23)")
-	clickhouseCommand    = app.Command("clickhouse", "ClickHouse native protocol module (port 9000)")
-	cobaltStrikeCommand  = app.Command("cobaltstrike", "Cobalt Strike team server module (port 50050)")
-	couchdbCommand       = app.Command("couchdb", "Apache CouchDB module (port 5984)")
-	elasticsearchCommand = app.Command("elasticsearch", "Elasticsearch module (port 9200)")
-	etcdCommand          = app.Command("etcd", "etcd module (port 2379)")
-	firebirdCommand      = app.Command("firebird", "Firebird SQL module (port 3050)")
-	ftpCommand           = app.Command("ftp", "FTP module (port 21)")
-	httpBasicCommand     = app.Command("http-basic", "HTTP Basic Auth module (port 80 / 443 TLS)")
-	httpFormCommand      = app.Command("http-form", "HTTP form POST module (port 80 / 443 TLS)")
-	httpProxyCommand     = app.Command("http-proxy", "HTTP proxy authentication module (port 8080)")
-	imapCommand          = app.Command("imap", "IMAP module (port 143 / 993 TLS)")
-	influxdbCommand      = app.Command("influxdb", "InfluxDB module (port 8086)")
-	ircCommand           = app.Command("irc", "IRC server password module (port 6667)")
-	kerberosCommand      = app.Command("kerberos", "Kerberos pre-authentication module, the usual AD spray channel (port 88, needs --domain)")
-	kerberosEnumCommand  = app.Command("kerberos-enum", "Kerberos user enumeration and AS-REP roastable account discovery, submits no password (port 88, needs --domain)")
-	ldapCommand          = app.Command("ldap", "LDAP module (port 389 / 636 TLS)")
-	mcpCommand           = app.Command("mcp", "Run as a Model Context Protocol server on stdio for use by an AI agent (see --mcp-scope)")
-	memcachedCommand     = app.Command("memcached", "Memcached SASL auth module (port 11211)")
-	mongoCommand         = app.Command("mongo", "MongoDB module (port 27017)")
-	mssqlCommand         = app.Command("mssql", "Microsoft SQL Server module (port 1433)")
-	mysqlCommand         = app.Command("mysql", "MySQL module (port 3306)")
-	neo4jCommand         = app.Command("neo4j", "Neo4j Bolt protocol module (port 7687)")
-	nntpCommand          = app.Command("nntp", "NNTP AUTHINFO module (port 119 / 563 TLS)")
-	oracleCommand        = app.Command("oracle", "Oracle Database module (port 1521)")
-	pop3Command          = app.Command("pop3", "POP3 module (port 110 / 995 TLS)")
-	postgresCommand      = app.Command("postgres", "PostgreSQL module (port 5432)")
-	radminCommand        = app.Command("radmin", "Radmin 2.x module (port 4899)")
-	rdpCommand           = app.Command("rdp", "RDP NLA/CredSSP module (port 3389)")
-	redisCommand         = app.Command("redis", "Redis module (port 6379)")
-	rexecCommand         = app.Command("rexec", "BSD rexec module (port 512)")
-	rloginCommand        = app.Command("rlogin", "BSD rlogin module (port 513)")
-	rpcapCommand         = app.Command("rpcap", "RPCAP remote packet capture module (port 2002)")
-	rshCommand           = app.Command("rsh", "BSD rsh module (port 514)")
-	rtspCommand          = app.Command("rtsp", "RTSP Basic/Digest Auth module (port 554)")
-	s7Command            = app.Command("s7", "Siemens S7 PLC password module (port 102)")
-	sipCommand           = app.Command("sip", "SIP Digest authentication module (port 5060)")
-	smbCommand           = app.Command("smb", "SMB module (port 445)")
-	smppCommand          = app.Command("smpp", "SMPP module (port 2775)")
-	smtpCommand          = app.Command("smtp", "SMTP AUTH module (port 25 / 465 TLS / 587 STARTTLS)")
-	smtpEnumCommand      = app.Command("smtp-enum", "SMTP user enumeration via VRFY/RCPT (port 25)")
-	snmpCommand          = app.Command("snmp", "SNMP v1/v2c community string module (port 161 UDP)")
-	socks5Command        = app.Command("socks5", "SOCKS5 username/password authentication module (port 1080)")
-	sshCommand           = app.Command("ssh", "SSH module (port 22)")
-	sshkeyCommand        = app.Command("sshkey", "SSH public key authentication module (port 22)")
-	svnCommand           = app.Command("svn", "Subversion HTTP/WebDAV module (port 3690)")
-	teamSpeakCommand     = app.Command("teamspeak", "TeamSpeak 3 ServerQuery module (port 10011)")
-	telnetCommand        = app.Command("telnet", "Telnet module (port 23 / TLS)")
-	vaultCommand         = app.Command("vault", "HashiCorp Vault userpass module (port 8200)")
-	vmauthdCommand       = app.Command("vmauthd", "VMware vmauthd module (port 902)")
-	vncCommand           = app.Command("vnc", "VNC module (port 5900)")
-	winrmCommand         = app.Command("winrm", "WinRM Basic Auth module (port 5985 / 5986 TLS)")
-	xmppCommand          = app.Command("xmpp", "XMPP SASL authentication module (port 5222)")
-
-	_ = []any{
-		listServicesFlag,
-		allCommand, amqpCommand, asteriskCommand, cassandraCommand, ciscoCommand, ciscoEnableCommand,
-		clickhouseCommand, cobaltStrikeCommand, couchdbCommand, elasticsearchCommand, etcdCommand,
-		firebirdCommand, ftpCommand, httpBasicCommand, httpFormCommand, httpProxyCommand, imapCommand,
-		influxdbCommand, ircCommand, kerberosCommand, kerberosEnumCommand, ldapCommand,
-		mcpCommand, memcachedCommand, mongoCommand, mssqlCommand,
-		mysqlCommand, neo4jCommand, nntpCommand, oracleCommand, pop3Command, postgresCommand,
-		radminCommand, rdpCommand, redisCommand, rexecCommand, rloginCommand, rpcapCommand,
-		rshCommand, rtspCommand, s7Command, sipCommand, smbCommand, smppCommand, smtpCommand,
-		smtpEnumCommand, snmpCommand, socks5Command, sshCommand, sshkeyCommand, svnCommand,
-		teamSpeakCommand, telnetCommand, vaultCommand, vmauthdCommand, vncCommand, winrmCommand,
-		xmppCommand,
-	}
 )
 
 // CustomUsageTemplate is a template for kingpin's help menu
@@ -213,7 +139,35 @@ Commands: {{template "FormatCommandList" .App.Commands}}
 {{end -}}
 `
 
+// registerCommands gives every module in the registry a command of the same
+// name, next to the two commands that are not modules. Kingpin lists commands
+// in the order they are registered, so they go in sorted.
+func registerCommands() {
+	help := map[string]string{
+		"all": "Auto-detect modules from scan file (requires -n)",
+		"mcp": "Run as a Model Context Protocol server on stdio for use by an AI agent (see --mcp-scope)",
+	}
+	for name, module := range modules.Modules {
+		if _, taken := help[name]; taken {
+			panic(fmt.Sprintf("module %q has the name of a built-in command", name))
+		}
+		help[name] = module.Help
+	}
+
+	names := make([]string, 0, len(help))
+	for name := range help {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	for _, name := range names {
+		app.Command(name, help[name])
+	}
+}
+
 func init() {
+	registerCommands()
+
 	if VERSION == "dev" {
 		if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
 			VERSION = info.Main.Version
@@ -271,11 +225,8 @@ func everyUsernameCarriesRealm(usernameArg, comboArg string) bool {
 		names = append(names, utils.LoadLines(usernameArg)...)
 	}
 	if comboArg != "" {
-		for _, line := range utils.LoadLines(comboArg) {
-			user, _, found := strings.Cut(line, ":")
-			if found {
-				names = append(names, user)
-			}
+		for _, cred := range scanner.LoadCombo(comboArg) {
+			names = append(names, cred.Username)
 		}
 	}
 	if len(names) == 0 {
@@ -341,11 +292,7 @@ func runMCPServer() error {
 
 // printServices prints all supported modules with their default ports.
 func printServices() {
-	names := make([]string, 0, len(modules.Modules))
-	for name := range modules.Modules {
-		names = append(names, name)
-	}
-	sort.Strings(names)
+	names := modules.Names()
 
 	fmt.Printf("%-20s %s\n", "SERVICE", "DEFAULT PORT")
 	fmt.Printf("%-20s %s\n", "-------", "------------")

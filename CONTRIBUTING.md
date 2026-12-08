@@ -40,7 +40,7 @@ Linux, macOS and Windows against the Go floor and current stable.
 
 | Path | What lives there |
 |------|------------------|
-| `main.go` | CLI definition (kingpin flags and one command per module) |
+| `main.go` | CLI definition (kingpin flags; commands come from the module registry) |
 | `scanner/` | Scheduling, concurrency, progress, result formatting |
 | `scanner/spray.go` | `--spray` scheduling and the per-account attempt budget |
 | `scanner/state.go` | `--resume` checkpointing |
@@ -56,9 +56,9 @@ Linux, macOS and Windows against the Go floor and current stable.
 
 ## Adding a module
 
-A module is one function plus one registry entry. Everything else —
-concurrency, retries, proxying, interface binding, progress, output formats —
-is handled by the scanner.
+A module is one function plus one registry entry. Everything else — the CLI
+command, concurrency, retries, proxying, interface binding, progress, output
+formats — is handled for you.
 
 ### 1. Write the handler
 
@@ -138,10 +138,16 @@ Add an entry to `Modules` in `scanner/modules/modules.go`:
 
 ```go
 "example": {
+    Help:        "Example protocol module (port 1234)",
     DefaultPort: 1234, Handler: ExampleHandler,
     DefaultUsername: "admin", DefaultPassword: "admin",
 },
 ```
+
+That entry is also the CLI wiring: `bruter example` exists as soon as it is in
+the map, with `Help` as its description, and `bruter -L`, the MCP server and
+the piped-input parser pick the module up from the same place. `Help` has to
+name the default port; a test holds the two together.
 
 `DefaultUsername` / `DefaultPassword` are the pair the reachability probe tries
 first; if it works, it is reported as a finding. Leave them out for a module
@@ -150,6 +156,7 @@ optional fields add more value than a wordlist ever will:
 
 ```go
 "example": {
+    Help:        "Example protocol module (port 1234)",
     DefaultPort: 1234, Handler: ExampleHandler,
     DefaultUsername: "admin", DefaultPassword: "admin",
 
@@ -165,17 +172,7 @@ optional fields add more value than a wordlist ever will:
 },
 ```
 
-### 3. Wire up the CLI
-
-In `main.go`, add the command next to its alphabetical neighbours and add the
-variable to the `_ = []any{...}` slice below the declarations (kingpin registers
-on construction; the slice keeps the unused variable alive):
-
-```go
-exampleCommand = app.Command("example", "Example protocol module (port 1234)")
-```
-
-### 4. Teach the scan importers about it
+### 3. Teach the scan importers about it
 
 So that `bruter all -n scan.xml` picks the service up:
 
@@ -186,7 +183,7 @@ So that `bruter all -n scan.xml` picks the service up:
 - `parser/stdin.go` — add the default port to `portServiceMap` for piped
   `fingerprintx` / `naabu` JSON that carries no service name.
 
-### 5. Update the tests
+### 4. Update the tests
 
 - `parser/golden_test.go` asserts every `serviceMap` value resolves to a real
   module, so a typo there fails the build rather than silently dropping targets.
@@ -199,7 +196,7 @@ So that `bruter all -n scan.xml` picks the service up:
   git diff parser/testdata/golden
   ```
 
-### 6. Add an integration script
+### 5. Add an integration script
 
 `tests/<name>.sh`, following the existing pattern: start the service in Docker,
 run the module against it, tear the container down.
@@ -216,10 +213,9 @@ These are not run by CI (they need live services) but they are how a reviewer
 verifies the module actually works. Say in the pull request which script you
 ran and what it found.
 
-### 7. Add it to the README
+### 6. Add it to the README
 
-New modules go in the module tables. Protocols that are unusual for a
-credential testing tool go in the first table, the rest in the second.
+New modules go in the module table, under the category that fits.
 
 ---
 

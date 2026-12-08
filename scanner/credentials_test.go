@@ -163,14 +163,14 @@ func TestLoadCredentialsIsTheSameInVulnsOnlyMode(t *testing.T) {
 	}
 }
 
-func TestBuildPasswordListsKeepsKeysAndPasswordsApart(t *testing.T) {
+func TestAllModeKeepsKeysAndPasswordsApart(t *testing.T) {
 	key := writeList(t, "id_test", "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n")
 
 	// In all mode one -p value serves every module: password modules read it
 	// as a wordlist, sshkey reads it as a key file.
 	s := newTestScanner(&Options{Passwords: key, Defaults: true})
 	s.loadCredentials()
-	passwords, keys := s.buildPasswordLists()
+	passwords, keys := s.Opts.PasswordList, s.sshKeyList()
 
 	keyLines := []string{"-----BEGIN OPENSSH PRIVATE KEY-----", "AAAA", "-----END OPENSSH PRIVATE KEY-----"}
 	if want := slices.Concat(keyLines, wordlists.DefaultPasswords); !reflect.DeepEqual(passwords, want) {
@@ -179,14 +179,22 @@ func TestBuildPasswordListsKeepsKeysAndPasswordsApart(t *testing.T) {
 	if want := slices.Concat([]string{key}, wordlists.DefaultSSHKeys); !reflect.DeepEqual(keys, want) {
 		t.Errorf("key list has %d entries, want the key file followed by %d embedded keys", len(keys), len(wordlists.DefaultSSHKeys))
 	}
-	if !reflect.DeepEqual(s.Opts.PasswordList, passwords) {
-		t.Error("Options.PasswordList, which the dashboard counts, does not match the password list")
-	}
 
 	// Nothing supplied and no defaults: both lists are empty.
 	empty := newTestScanner(&Options{})
 	empty.loadCredentials()
-	if passwords, keys := empty.buildPasswordLists(); len(passwords) != 0 || len(keys) != 0 {
+	if passwords, keys := empty.Opts.PasswordList, empty.sshKeyList(); len(passwords) != 0 || len(keys) != 0 {
 		t.Errorf("with no -p and no --defaults got %d passwords and %d keys, want none", len(passwords), len(keys))
+	}
+}
+
+func TestCredentialPairsCountsTheMatrixPlusComboPairs(t *testing.T) {
+	opts := &Options{
+		UsernameList: []string{"a", "b", "c"},
+		PasswordList: []string{"1", "2"},
+		ComboList:    []modules.Credential{pair("x", "y")},
+	}
+	if got := opts.credentialPairs(); got != 7 {
+		t.Errorf("credentialPairs() = %d, want 7 (3 users x 2 passwords + 1 combo)", got)
 	}
 }

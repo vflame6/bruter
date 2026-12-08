@@ -304,16 +304,7 @@ func (s *Scanner) RunSpray(ctx context.Context, command, targets string) error {
 		budget = NewAccountBudget(s.Opts.MaxAttemptsPerUser)
 	}
 
-	var progress *Progress
-	if !logger.IsQuiet() && !s.Opts.NoStats {
-		progress = NewProgress(s, totalCreds, s.TargetCount)
-		logger.SetProgressClearer(progress.Clear)
-		progress.Start()
-	}
-
-	var resultsWg sync.WaitGroup
-	resultsWg.Add(1)
-	go GetResults(s.Results, s.Opts.OutputFile, &resultsWg, s.Successes, s.Opts.JSON)
+	reporting := s.begin(totalCreds)
 
 	live := s.probeTargets(ctx, &module, all)
 	if len(live) == 0 {
@@ -362,26 +353,11 @@ func (s *Scanner) RunSpray(ctx context.Context, command, targets string) error {
 		}
 	}
 
-	close(s.Results)
-	resultsWg.Wait()
-
-	if progress != nil {
-		progress.Stop()
-		logger.SetProgressClearer(nil)
-	}
-
-	s.Stop()
-
-	logger.Infof("Done: %d credential pairs tried, %d successful logins found",
-		s.Attempts.Load(), s.Successes.Load())
+	reporting.end(ctx)
 
 	if s.Opts.MaxAttemptsPerUser > 0 && len(users) > 0 {
 		logger.Infof("%d of %d accounts still had attempt budget left",
 			budget.remaining(users), len(users))
-	}
-
-	if ctx.Err() != nil {
-		logger.Infof("Interrupted")
 	}
 
 	return nil
@@ -461,25 +437,15 @@ func (s *Scanner) probeTargets(ctx context.Context, module *modules.Module, all 
 // whether the service answers and whether it speaks TLS. A username that does
 // not exist cannot be locked out, so this costs no budget.
 func (s *Scanner) probeReachable(ctx context.Context, module *modules.Module, target *modules.Target) bool {
-	cred := s.anonymousProbeCredential()
-
-	if _, err := module.Handler(ctx, s.Opts.ProxyDialer, s.Opts.Timeout, target, cred); err == nil {
-		return true
+	if _, err := s.answers(ctx, module, target, s.anonymousProbeCredential()); err != nil {
+		// Report the reason: a module that rejected the probe for a
+		// configuration reason, such as a missing realm, is not the same as an
+		// unreachable host, and "no targets responded" on its own sends people
+		// hunting a firewall.
+		logger.Debugf("%s dropped from the spray: %v", target.Addr(), err)
+		return false
 	}
-
-	logger.Debugf("%s did not answer with encryption, trying plaintext", target.Addr())
-	target.Encryption = false
-
-	_, err := module.Handler(ctx, s.Opts.ProxyDialer, s.Opts.Timeout, target, cred)
-	if err == nil {
-		return true
-	}
-
-	// Report the reason: a module that rejected the probe for a configuration
-	// reason, such as a missing realm, is not the same as an unreachable host,
-	// and "no targets responded" on its own sends people hunting a firewall.
-	logger.Debugf("%s dropped from the spray: %v", target.Addr(), err)
-	return false
+	return true
 }
 
 // runSprayRound tries every credential in the round against every live target

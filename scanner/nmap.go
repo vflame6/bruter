@@ -24,6 +24,7 @@ type hostService struct {
 // lists. Hosts are processed in parallel (-C), with up to -N services per host
 // running concurrently, each using -c threads.
 func (s *Scanner) RunNmap(ctx context.Context, scanFile string) error {
+	// For the ways out that come before the scan starts; Stop is idempotent.
 	defer s.Stop()
 
 	targets, err := parser.ParseFile(scanFile, parser.FormatUnknown)
@@ -83,8 +84,8 @@ func (s *Scanner) runAllMode(ctx context.Context, source string, targets []parse
 	// Set target count for progress tracking
 	s.TargetCount = int64(len(targets))
 
-	// Build per-module password lists (sshkey needs special handling)
-	defaultPasswords, sshkeyPasswords := s.buildPasswordLists()
+	// sshkey reads -p as key files, every other module as passwords.
+	passwords, sshKeys := s.Opts.PasswordList, s.sshKeyList()
 
 	// Print dashboard
 	if !logger.IsQuiet() {
@@ -96,14 +97,9 @@ func (s *Scanner) runAllMode(ctx context.Context, source string, targets []parse
 		})
 	}
 
-	// Start progress display (disabled in quiet or no-stats mode)
-	var progress *Progress
-	if !logger.IsQuiet() && !s.Opts.NoStats {
-		totalCreds := int64(len(s.Opts.UsernameList))*int64(len(s.Opts.PasswordList)) + int64(len(s.Opts.ComboList))
-		progress = NewProgress(s, totalCreds, s.TargetCount)
-		logger.SetProgressClearer(progress.Clear)
-		progress.Start()
-	}
+	// Nothing above can produce a result, so reporting starts here: an early
+	// return must not leave anyone waiting on it.
+	reporting := s.begin(s.Opts.credentialPairs())
 
 	logger.Debugf("found %d targets across %d services in %s", len(targets), len(serviceCounts), source)
 	for svc, count := range serviceCounts {
@@ -114,29 +110,10 @@ func (s *Scanner) runAllMode(ctx context.Context, source string, targets []parse
 	hostGroups := s.groupByHost(targets)
 	logger.Debugf("scanning %d unique hosts", len(hostGroups))
 
-	// Nothing above can produce a result, so the collector starts here: an
-	// early return must not leave anyone waiting on it.
-	var resultsWg sync.WaitGroup
-	resultsWg.Add(1)
-	go GetResults(s.Results, s.Opts.OutputFile, &resultsWg, s.Successes, s.Opts.JSON)
-
 	// Process hosts in parallel
-	s.runHostGroups(ctx, hostGroups, defaultPasswords, sshkeyPasswords)
+	s.runHostGroups(ctx, hostGroups, passwords, sshKeys)
 
-	close(s.Results)
-	resultsWg.Wait()
-
-	if progress != nil {
-		progress.Stop()
-		logger.SetProgressClearer(nil)
-	}
-
-	if ctx.Err() != nil {
-		logger.Infof("Interrupted: %d credential pairs tried, %d successful logins found", s.Attempts.Load(), s.Successes.Load())
-	} else {
-		logger.Infof("Done: %d credential pairs tried, %d successful logins found", s.Attempts.Load(), s.Successes.Load())
-	}
-
+	reporting.end(ctx)
 	return nil
 }
 

@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -27,8 +26,8 @@ const (
 )
 
 // instructions is sent to the client on connect.
-const instructions = `bruter tests credentials against 54+ network protocols and can read nmap,
-Nessus and Nexpose scan output.
+var instructions = fmt.Sprintf("bruter tests credentials against %d network protocols and can read nmap,\n", len(modules.Modules)) +
+	`Nessus and Nexpose scan output.
 
 Only the hosts in the operator's scope file may be tested. Call check_scope
 before run_module or spray; targets outside the scope are refused. If
@@ -129,11 +128,7 @@ func registerReadOnlyTools(server *mcp.Server, scope *Scope) {
 		Description: "List every protocol module bruter can run, with its default port.",
 		Annotations: readOnly(),
 	}, func(_ context.Context, _ *mcp.CallToolRequest, _ listServicesInput) (*mcp.CallToolResult, listServicesOutput, error) {
-		names := make([]string, 0, len(modules.Modules))
-		for name := range modules.Modules {
-			names = append(names, name)
-		}
-		sort.Strings(names)
+		names := modules.Names()
 
 		services := make([]serviceInfo, 0, len(names))
 		for _, name := range names {

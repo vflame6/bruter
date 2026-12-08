@@ -3,6 +3,7 @@ package modules
 import (
 	"context"
 	"fmt"
+	"io"
 	"time"
 
 	"github.com/vflame6/bruter/utils"
@@ -31,7 +32,7 @@ func RexecHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout t
 	}
 
 	resp := make([]byte, 1)
-	if _, err = utils.ReadFull(conn, resp); err != nil {
+	if _, err = io.ReadFull(conn, resp); err != nil {
 		return false, err
 	}
 	if resp[0] == 0x00 {

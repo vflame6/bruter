@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -121,7 +120,7 @@ func (s *Scanner) printDashboard(cfg dashboardConfig) {
 	userCount := len(o.UsernameList)
 	passCount := len(o.PasswordList)
 	comboCount := len(o.ComboList)
-	totalCreds := int64(userCount)*int64(passCount) + int64(comboCount)
+	totalCreds := o.credentialPairs()
 
 	fmt.Println("-------------------------------------------------------")
 
@@ -281,15 +280,7 @@ func (s *Scanner) loadCredentials() {
 	}
 
 	if s.Opts.Combo != "" {
-		for _, line := range utils.LoadLines(s.Opts.Combo) {
-			parts := strings.SplitN(line, ":", 2)
-			if len(parts) == 2 {
-				s.Opts.ComboList = append(s.Opts.ComboList, modules.Credential{
-					Username: parts[0],
-					Password: parts[1],
-				})
-			}
-		}
+		s.Opts.ComboList = append(s.Opts.ComboList, LoadCombo(s.Opts.Combo)...)
 	}
 
 	var extraCreds []modules.Credential
@@ -307,6 +298,24 @@ func (s *Scanner) loadCredentials() {
 	if len(extraCreds) > 0 {
 		s.Opts.ComboList = append(extraCreds, s.Opts.ComboList...)
 	}
+}
+
+// LoadCombo reads a --combo wordlist: one user:pass pair per line. Only the
+// first colon separates, so a password may contain one, and a line without a
+// colon is skipped.
+func LoadCombo(path string) []modules.Credential {
+	var pairs []modules.Credential
+	for _, line := range utils.LoadLines(path) {
+		if username, password, ok := strings.Cut(line, ":"); ok {
+			pairs = append(pairs, modules.Credential{Username: username, Password: password})
+		}
+	}
+	return pairs
+}
+
+// credentialPairs is how many pairs the wordlist pass tries against one target.
+func (o *Options) credentialPairs() int64 {
+	return int64(len(o.UsernameList))*int64(len(o.PasswordList)) + int64(len(o.ComboList))
 }
 
 // collapseForEnum reduces the credential set for an enumeration module.
@@ -343,36 +352,18 @@ func collapseForEnum(opts *Options, module *modules.Module) {
 	opts.ComboList = nil
 }
 
-// buildPasswordLists creates default and sshkey password lists for nmap/stdin mode.
-// Returns (defaultPasswords, sshkeyPasswords).
-func (s *Scanner) buildPasswordLists() ([]string, []string) {
-	var userPasswords []string
+// sshKeyList is the -p value read the way the sshkey module needs it: as key
+// files rather than passwords. All mode loads credentials once for every
+// module, and loadCredentials has by then read -p as a password wordlist.
+func (s *Scanner) sshKeyList() []string {
+	var keys []string
 	if s.Opts.Passwords != "" {
-		userPasswords = utils.LoadLines(s.Opts.Passwords)
-	}
-
-	// Default (non-sshkey) passwords
-	var defaultPasswords []string
-	if userPasswords != nil {
-		defaultPasswords = append(defaultPasswords, userPasswords...)
+		keys = utils.LoadSSHKeyPaths(s.Opts.Passwords)
 	}
 	if s.Opts.Defaults {
-		defaultPasswords = append(defaultPasswords, wordlists.DefaultPasswords...)
+		keys = append(keys, wordlists.DefaultSSHKeys...)
 	}
-
-	// SSH key paths
-	var sshkeyPasswords []string
-	if s.Opts.Passwords != "" {
-		sshkeyPasswords = utils.LoadSSHKeyPaths(s.Opts.Passwords)
-	}
-	if s.Opts.Defaults {
-		sshkeyPasswords = append(sshkeyPasswords, wordlists.DefaultSSHKeys...)
-	}
-
-	// Set on Options for dashboard display
-	s.Opts.PasswordList = defaultPasswords
-
-	return defaultPasswords, sshkeyPasswords
+	return keys
 }
 
 // NewScanner function creates new scanner object based on options
@@ -482,6 +473,54 @@ func (s *Scanner) Stop() {
 	}
 }
 
+// run is the part of a scan every mode shares: the live progress line and the
+// goroutine that prints and records results.
+type run struct {
+	scanner  *Scanner
+	progress *Progress
+	results  sync.WaitGroup
+}
+
+// begin starts collecting results and, unless output is quiet or --no-stats is
+// set, the progress line. perTarget is the number of attempts expected against
+// each target; Scanner.TargetCount has to be set first.
+func (s *Scanner) begin(perTarget int64) *run {
+	r := &run{scanner: s}
+
+	if !logger.IsQuiet() && !s.Opts.NoStats {
+		r.progress = NewProgress(s, perTarget, s.TargetCount)
+		logger.SetProgressClearer(r.progress.Clear)
+		r.progress.Start()
+	}
+
+	r.results.Add(1)
+	go GetResults(s.Results, s.Opts.OutputFile, &r.results, s.Successes, s.Opts.JSON)
+	return r
+}
+
+// end waits for every result to be written, clears the progress line, closes
+// the output file and checkpoint, and prints the totals. Nothing may send a
+// result once it is called.
+func (r *run) end(ctx context.Context) {
+	s := r.scanner
+
+	close(s.Results)
+	r.results.Wait()
+
+	if r.progress != nil {
+		r.progress.Stop()
+		logger.SetProgressClearer(nil)
+	}
+
+	s.Stop()
+
+	logger.Infof("Done: %d credential pairs tried, %d successful logins found",
+		s.Attempts.Load(), s.Successes.Load())
+	if ctx.Err() != nil {
+		logger.Infof("Interrupted")
+	}
+}
+
 // Run method is used to handle parallel execution for a single module.
 func (s *Scanner) Run(ctx context.Context, command, targets string) error {
 	var count int
@@ -543,14 +582,7 @@ func (s *Scanner) Run(ctx context.Context, command, targets string) error {
 		s.Opts.Parallel = count
 	}
 
-	// start progress display (disabled in quiet or no-stats mode)
-	var progress *Progress
-	if !logger.IsQuiet() && !s.Opts.NoStats {
-		totalCreds := int64(len(s.Opts.UsernameList))*int64(len(s.Opts.PasswordList)) + int64(len(s.Opts.ComboList))
-		progress = NewProgress(s, totalCreds, s.TargetCount)
-		logger.SetProgressClearer(progress.Clear)
-		progress.Start()
-	}
+	reporting := s.begin(s.Opts.credentialPairs())
 
 	// send targets to targets channel
 	go SendTargets(ctx, s.Targets, c.DefaultPort, targets)
@@ -561,35 +593,15 @@ func (s *Scanner) Run(ctx context.Context, command, targets string) error {
 		parallelWg.Add(1)
 		go s.ParallelHandler(ctx, &parallelWg, &c)
 	}
-
-	// wait for GetResults to finish draining before returning
-	var resultsWg sync.WaitGroup
-	resultsWg.Add(1)
-	go GetResults(s.Results, s.Opts.OutputFile, &resultsWg, s.Successes, s.Opts.JSON)
 	parallelWg.Wait()
-	close(s.Results)
-	resultsWg.Wait()
 
-	// stop progress display before printing final stats
-	if progress != nil {
-		progress.Stop()
-		logger.SetProgressClearer(nil)
-	}
-
-	// flush/close output file after GetResults has finished draining
-	s.Stop()
-
-	// print exit stats on normal exit and on cancellation
-	logger.Infof("Done: %d credential pairs tried, %d successful logins found",
-		s.Attempts.Load(), s.Successes.Load())
-
-	if ctx.Err() != nil {
-		logger.Infof("Interrupted")
-	}
-
+	reporting.end(ctx)
 	return nil
 }
 
+// ParallelHandler takes targets off the queue and sends each through the
+// stages in order: the reachability probe, then (with --vulns) the module's
+// vulnerability checks and known defaults, then the wordlist.
 func (s *Scanner) ParallelHandler(ctx context.Context, wg *sync.WaitGroup, module *modules.Module) {
 	defer wg.Done()
 
@@ -618,33 +630,15 @@ func (s *Scanner) ParallelHandler(ctx context.Context, wg *sync.WaitGroup, modul
 		}
 
 		if defaultCredsWork {
-			s.Results <- &Result{
-				Command:        s.Opts.Command,
-				IP:             target.IP,
-				Port:           target.Port,
-				Username:       module.DefaultUsername,
-				Password:       module.DefaultPassword,
-				OriginalTarget: target.OriginalTarget,
-				Timestamp:      time.Now(),
-			}
-			if s.Opts.GlobalStop {
-				s.globalDone.Store(true)
-			}
+			s.report(target, s.Opts.Command, modules.Credential{Username: module.DefaultUsername, Password: module.DefaultPassword})
 			if s.Opts.StopOnSuccess || s.Opts.GlobalStop {
 				continue
 			}
 		}
 
 		// run vuln checks and default creds when --vulns or --defaults is set
-		if s.Opts.Vulns {
-			stopped := s.runVulnChecks(ctx, module, target)
-			if stopped {
-				continue
-			}
-			stopped = s.runDefaultCreds(ctx, module, target)
-			if stopped {
-				continue
-			}
+		if s.Opts.Vulns && s.runVulnStage(ctx, module, target) {
+			continue
 		}
 
 		// skip wordlist brute-force when --vulns is set without --defaults
@@ -682,7 +676,6 @@ func (s *Scanner) annotateTarget(target *modules.Target) {
 }
 
 // probe checks if a target is reachable and whether default credentials work.
-// It tries encrypted connection first, falling back to plaintext.
 // Returns (reachable, defaultCredsWork).
 func (s *Scanner) probe(ctx context.Context, module *modules.Module, target *modules.Target) (bool, bool) {
 	// Enumeration modules answer "this account exists", so a default-credential
@@ -703,33 +696,33 @@ func (s *Scanner) probe(ctx context.Context, module *modules.Module, target *mod
 		logger.Debugf("trying default credentials on %s:%d", target.IP, target.Port)
 	}
 
-	// try with encryption first (target.Encryption defaults to true)
-	isSuccess, err := module.Handler(ctx, s.Opts.ProxyDialer, s.Opts.Timeout, target, cred)
-	if err == nil {
-		return true, s.recordProbeSuccess(target, isSuccess && report)
+	valid, err := s.answers(ctx, module, target, cred)
+	if err != nil {
+		logger.Debugf("failed to connect to %s:%d: %v", target.IP, target.Port, err)
+		return false, false
 	}
 
-	// fallback to plaintext
-	logger.Debugf("failed to connect to %s:%d with encryption, trying plaintext", target.IP, target.Port)
-	target.Encryption = false
-	isSuccess, err = module.Handler(ctx, s.Opts.ProxyDialer, s.Opts.Timeout, target, cred)
-	if err == nil {
-		return true, s.recordProbeSuccess(target, isSuccess && report)
+	found := valid && report
+	if found {
+		markSucceeded(target)
 	}
-
-	logger.Debugf("failed to connect to %s:%d: %v", target.IP, target.Port, err)
-	return false, false
+	return true, found
 }
 
-// recordProbeSuccess marks the target solved when the probe really did
-// recover credentials, and returns what it was told so probe can pass it on.
-func (s *Scanner) recordProbeSuccess(target *modules.Target, success bool) bool {
-	if success {
-		target.Mutex.Lock()
-		target.Success = true
-		target.Mutex.Unlock()
+// answers runs the module against the target with encryption and, if the
+// service does not answer that way, once more in plaintext, leaving
+// target.Encryption at whichever worked. valid is the handler's verdict on
+// cred; err is non-nil only when the service answered neither way.
+func (s *Scanner) answers(ctx context.Context, module *modules.Module, target *modules.Target, cred *modules.Credential) (valid bool, err error) {
+	// target.Encryption defaults to true
+	valid, err = module.Handler(ctx, s.Opts.ProxyDialer, s.Opts.Timeout, target, cred)
+	if err == nil {
+		return valid, nil
 	}
-	return success
+
+	logger.Debugf("%s did not answer with encryption, trying plaintext", target.Addr())
+	target.Encryption = false
+	return module.Handler(ctx, s.Opts.ProxyDialer, s.Opts.Timeout, target, cred)
 }
 
 // anonymousProbeCredential returns a credential for a principal that should
@@ -760,10 +753,27 @@ func (s *Scanner) probeRealm() string {
 	return ""
 }
 
-// runVulnChecks executes module-defined vulnerability checks (e.g. ssh-hole, anonymous login).
-// Returns true if stop-on-success triggered and brute-force should be skipped.
-func (s *Scanner) runVulnChecks(ctx context.Context, module *modules.Module, target *modules.Target) bool {
+// runVulnStage is the --vulns part of a target: every vulnerability check the
+// module defines (e.g. ssh-hole, anonymous login), then its known default
+// credentials. It returns true when the target is finished and the wordlist
+// must not run.
+func (s *Scanner) runVulnStage(ctx context.Context, module *modules.Module, target *modules.Target) bool {
 	for _, check := range module.VulnChecks {
+		// A check has its own handler, is reported under its own name, and is
+		// answered by its first hit.
+		if s.tryList(ctx, target, "vuln check "+check.Name, check.Name, check.Handler, check.Creds, true) {
+			return true
+		}
+	}
+	return s.tryList(ctx, target, "default cred", s.Opts.Command, module.Handler, module.DefaultCreds, false)
+}
+
+// tryList runs a fixed list of credentials through one handler, reporting hits
+// under command. With firstHitEnds the rest of the list is skipped after a
+// hit. It returns true when the run must not go on to anything else for this
+// target: it was cancelled, or a stop-on-success flag has been satisfied.
+func (s *Scanner) tryList(ctx context.Context, target *modules.Target, what, command string, handler modules.ModuleHandler, creds []modules.Credential, firstHitEnds bool) bool {
+	for i := range creds {
 		if ctx.Err() != nil {
 			return true
 		}
@@ -774,117 +784,60 @@ func (s *Scanner) runVulnChecks(ctx context.Context, module *modules.Module, tar
 			return true
 		}
 
-		for _, cred := range check.Creds {
-			if ctx.Err() != nil {
-				return true
-			}
+		cred := creds[i]
+		logger.Debugf("%s: trying %s:%s on %s:%d", what, cred.Username, cred.Password, target.IP, target.Port)
+		s.Attempts.Add(1)
 
-			c := cred
-			logger.Debugf("vuln check %s: trying %s:%s on %s:%d", check.Name, c.Username, c.Password, target.IP, target.Port)
-			s.Attempts.Add(1)
+		ok, err := handler(ctx, s.Opts.ProxyDialer, s.Opts.Timeout, target, &cred)
+		s.logAttempt(command, target, &cred, ok, err)
+		if !ok {
+			continue
+		}
 
-			ok, err := check.Handler(ctx, s.Opts.ProxyDialer, s.Opts.Timeout, target, &c)
-
-			if s.Opts.Verbose {
-				status := "FAIL"
-				if err != nil {
-					status = "ERROR"
-				}
-				if ok {
-					status = "SUCCESS"
-				}
-				logger.Verbosef("%s %s %s:%s -> %s",
-					check.Name,
-					net.JoinHostPort(target.IP.String(), strconv.Itoa(target.Port)),
-					c.Username, c.Password, status,
-				)
-			}
-
-			if ok {
-				target.Mutex.Lock()
-				target.Success = true
-				target.Mutex.Unlock()
-
-				s.Results <- &Result{
-					Command:        check.Name,
-					IP:             target.IP,
-					Port:           target.Port,
-					Username:       c.Username,
-					Password:       c.Password,
-					OriginalTarget: target.OriginalTarget,
-					Timestamp:      time.Now(),
-				}
-				if s.Opts.GlobalStop {
-					s.globalDone.Store(true)
-				}
-				if s.Opts.StopOnSuccess || s.Opts.GlobalStop {
-					return true
-				}
-				break
-			}
+		s.report(target, command, cred)
+		if s.Opts.StopOnSuccess || s.Opts.GlobalStop {
+			return true
+		}
+		if firstHitEnds {
+			break
 		}
 	}
 	return false
 }
 
-// runDefaultCreds tests module-specific known default credentials.
-// Returns true if stop-on-success triggered.
-func (s *Scanner) runDefaultCreds(ctx context.Context, module *modules.Module, target *modules.Target) bool {
-	for _, cred := range module.DefaultCreds {
-		if ctx.Err() != nil {
-			return true
-		}
-		if s.Opts.GlobalStop && s.globalDone.Load() {
-			return true
-		}
-		if s.Opts.StopOnSuccess && targetSucceeded(target) {
-			return true
-		}
+// report marks the target solved, queues the hit for output, and trips the
+// run-wide stop when -F is set. command is the name the hit is reported under:
+// the module's, or that of the vulnerability check that fired.
+func (s *Scanner) report(target *modules.Target, command string, cred modules.Credential) {
+	markSucceeded(target)
 
-		c := cred
-		logger.Debugf("default cred: trying %s:%s on %s:%d", c.Username, c.Password, target.IP, target.Port)
-		s.Attempts.Add(1)
-
-		ok, err := module.Handler(ctx, s.Opts.ProxyDialer, s.Opts.Timeout, target, &c)
-
-		if s.Opts.Verbose {
-			status := "FAIL"
-			if err != nil {
-				status = "ERROR"
-			}
-			if ok {
-				status = "SUCCESS"
-			}
-			logger.Verbosef("%s %s %s:%s -> %s",
-				s.Opts.Command,
-				net.JoinHostPort(target.IP.String(), strconv.Itoa(target.Port)),
-				c.Username, c.Password, status,
-			)
-		}
-
-		if ok {
-			target.Mutex.Lock()
-			target.Success = true
-			target.Mutex.Unlock()
-
-			s.Results <- &Result{
-				Command:        s.Opts.Command,
-				IP:             target.IP,
-				Port:           target.Port,
-				Username:       c.Username,
-				Password:       c.Password,
-				OriginalTarget: target.OriginalTarget,
-				Timestamp:      time.Now(),
-			}
-			if s.Opts.GlobalStop {
-				s.globalDone.Store(true)
-			}
-			if s.Opts.StopOnSuccess || s.Opts.GlobalStop {
-				return true
-			}
-		}
+	s.Results <- &Result{
+		Command:        command,
+		IP:             target.IP,
+		Port:           target.Port,
+		Username:       cred.Username,
+		Password:       cred.Password,
+		OriginalTarget: target.OriginalTarget,
+		Timestamp:      time.Now(),
 	}
-	return false
+	if s.Opts.GlobalStop {
+		s.globalDone.Store(true)
+	}
+}
+
+// logAttempt writes the --verbose line for one attempt and its outcome.
+func (s *Scanner) logAttempt(command string, target *modules.Target, cred *modules.Credential, valid bool, err error) {
+	if !s.Opts.Verbose {
+		return
+	}
+	status := "FAIL"
+	if err != nil {
+		status = "ERROR"
+	}
+	if valid {
+		status = "SUCCESS"
+	}
+	logger.Verbosef("%s %s %s:%s -> %s", command, target.Addr(), cred.Username, cred.Password, status)
 }
 
 func (s *Scanner) ThreadHandler(ctx context.Context, wg *sync.WaitGroup, credentials <-chan *modules.Credential, handler modules.ModuleHandler, target *modules.Target) {
@@ -924,26 +877,8 @@ func (s *Scanner) ThreadHandler(ctx context.Context, wg *sync.WaitGroup, credent
 
 		logger.Debugf("trying %s:%s on %s:%d", credential.Username, credential.Password, target.IP, target.Port)
 		s.Attempts.Add(1)
-		// ignore error here because it is used on initial check with default credentials
 		isSuccess, err := handler(ctx, s.Opts.ProxyDialer, s.Opts.Timeout, target, credential)
-
-		// verbose: log every attempt with result status
-		if s.Opts.Verbose {
-			status := "FAIL"
-			if err != nil {
-				status = "ERROR"
-			}
-			if isSuccess {
-				status = "SUCCESS"
-			}
-			logger.Verbosef("%s %s %s:%s -> %s",
-				s.Opts.Command,
-				net.JoinHostPort(target.IP.String(), strconv.Itoa(target.Port)),
-				credential.Username,
-				credential.Password,
-				status,
-			)
-		}
+		s.logAttempt(s.Opts.Command, target, credential, isSuccess, err)
 
 		if err == nil {
 			// The service answered, so this pair is settled either way and a
@@ -962,22 +897,7 @@ func (s *Scanner) ThreadHandler(ctx context.Context, wg *sync.WaitGroup, credent
 		}
 
 		if isSuccess {
-			target.Mutex.Lock()
-			target.Success = true
-			target.Mutex.Unlock()
-
-			s.Results <- &Result{
-				Command:        s.Opts.Command,
-				IP:             target.IP,
-				Port:           target.Port,
-				Username:       credential.Username,
-				Password:       credential.Password,
-				OriginalTarget: target.OriginalTarget,
-				Timestamp:      time.Now(),
-			}
-			if s.Opts.GlobalStop {
-				s.globalDone.Store(true)
-			}
+			s.report(target, s.Opts.Command, *credential)
 		}
 
 		// In spray mode --delay is the pause between rounds, applied once by
@@ -987,6 +907,13 @@ func (s *Scanner) ThreadHandler(ctx context.Context, wg *sync.WaitGroup, credent
 			time.Sleep(s.Opts.Delay)
 		}
 	}
+}
+
+// markSucceeded records that valid credentials were found for the target.
+func markSucceeded(target *modules.Target) {
+	target.Mutex.Lock()
+	defer target.Mutex.Unlock()
+	target.Success = true
 }
 
 // targetRetries reads Target.Retries under its mutex.

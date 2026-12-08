@@ -3,6 +3,7 @@ package modules
 import (
 	"context"
 	"encoding/binary"
+	"io"
 	"net"
 	"reflect"
 	"strconv"
@@ -225,11 +226,11 @@ func startFakeKDC(t *testing.T, replies ...[]byte) *fakeKDC {
 				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 
 				var header [4]byte
-				if _, err := utils.ReadFull(conn, header[:]); err != nil {
+				if _, err := io.ReadFull(conn, header[:]); err != nil {
 					return
 				}
 				body := make([]byte, binary.BigEndian.Uint32(header[:]))
-				if _, err := utils.ReadFull(conn, body); err != nil {
+				if _, err := io.ReadFull(conn, body); err != nil {
 					return
 				}
 				select {
@@ -466,11 +467,11 @@ func TestKerberosRejectsOversizedReply(t *testing.T) {
 		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 
 		var header [4]byte
-		if _, err := utils.ReadFull(conn, header[:]); err != nil {
+		if _, err := io.ReadFull(conn, header[:]); err != nil {
 			return
 		}
 		body := make([]byte, binary.BigEndian.Uint32(header[:]))
-		if _, err := utils.ReadFull(conn, body); err != nil {
+		if _, err := io.ReadFull(conn, body); err != nil {
 			return
 		}
 		// Claim a 2 GiB message without sending it.

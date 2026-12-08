@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -499,6 +500,13 @@ func TestParseScanRequiresPath(t *testing.T) {
 	}
 	if !strings.Contains(text, "path is required") {
 		t.Errorf("error = %q, want it to say the path is required", text)
+	}
+}
+
+func TestInstructionsStateHowManyProtocolsThereAre(t *testing.T) {
+	want := fmt.Sprintf("against %d network protocols", len(modules.Modules))
+	if !strings.Contains(instructions, want) {
+		t.Errorf("server instructions do not say %q:\n%s", want, instructions)
 	}
 }
 

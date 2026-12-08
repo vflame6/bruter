@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -28,13 +27,6 @@ import (
 //	  --form-path "/login" --form-user "username" --form-pass "password" \
 //	  --form-fail "Invalid credentials"
 func HTTPFormHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
-	hostPort := target.Addr()
-
-	scheme := "http"
-	if target.Encryption {
-		scheme = "https"
-	}
-
 	// Get form configuration from target Extra.
 	formPath, _ := target.GetExtra("form_path")
 	formUser, _ := target.GetExtra("form_user")
@@ -53,8 +45,6 @@ func HTTPFormHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeou
 		formPass = "password"
 	}
 
-	targetURL := fmt.Sprintf("%s://%s%s", scheme, hostPort, formPath)
-
 	// Build form data.
 	formData := url.Values{}
 	formData.Set(formUser, credential.Username)
@@ -72,19 +62,11 @@ func HTTPFormHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeou
 		}
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, strings.NewReader(formData.Encode()))
+	req, err := newTargetRequest(ctx, target, http.MethodPost, formPath, strings.NewReader(formData.Encode()))
 	if err != nil {
 		return false, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	if net.ParseIP(target.OriginalTarget) == nil {
-		host := target.OriginalTarget
-		if h, _, err2 := net.SplitHostPort(target.OriginalTarget); err2 == nil {
-			host = h
-		}
-		req.Host = host
-	}
 
 	resp, err := dialer.HTTPClient.Do(req)
 	if err != nil {

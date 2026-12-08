@@ -1,8 +1,11 @@
 package parser
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/vflame6/bruter/scanner/modules"
 )
 
 func TestParseStdin_FingerprintxJSON(t *testing.T) {
@@ -160,5 +163,22 @@ func TestParseStdin_IPv6PlainText(t *testing.T) {
 	}
 	if targets[0].Host != "[::1]" || targets[0].Port != 22 {
 		t.Errorf("got %+v", targets[0])
+	}
+}
+
+// TestParseStdin_EveryModuleNameIsAService: a tool that already knows which
+// module it wants can name it in the service field, whatever the port. That
+// has to hold for every module, so it is checked against the registry.
+func TestParseStdin_EveryModuleNameIsAService(t *testing.T) {
+	for name := range modules.Modules {
+		input := fmt.Sprintf(`{"host":"192.0.2.7","port":61234,"service":%q}`, name)
+
+		targets, err := ParseStdin(strings.NewReader(input))
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", name, err)
+		}
+		if len(targets) != 1 || targets[0].Service != name {
+			t.Errorf("service %q on an unassigned port parsed as %+v, want one target for module %q", name, targets, name)
+		}
 	}
 }

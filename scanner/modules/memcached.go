@@ -3,6 +3,7 @@ package modules
 import (
 	"context"
 	"encoding/binary"
+	"io"
 	"time"
 
 	"github.com/vflame6/bruter/utils"
@@ -57,7 +58,7 @@ func MemcachedHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeo
 
 	// Read response header (24 bytes).
 	respHeader := make([]byte, 24)
-	if _, err = readFull(conn, respHeader); err != nil {
+	if _, err = io.ReadFull(conn, respHeader); err != nil {
 		return false, err
 	}
 
@@ -107,17 +108,4 @@ func MemcachedNoAuthHandler(ctx context.Context, dialer *utils.ProxyAwareDialer,
 	}
 
 	return false, nil
-}
-
-// readFull reads exactly len(buf) bytes from conn.
-func readFull(conn interface{ Read([]byte) (int, error) }, buf []byte) (int, error) {
-	total := 0
-	for total < len(buf) {
-		n, err := conn.Read(buf[total:])
-		total += n
-		if err != nil {
-			return total, err
-		}
-	}
-	return total, nil
 }

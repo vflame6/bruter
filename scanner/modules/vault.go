@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -24,29 +23,11 @@ func VaultHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout t
 	}
 	reqData := bytes.NewBuffer(reqJson)
 
-	hostPort := target.Addr()
-	var url string
-	if target.Encryption {
-		url = fmt.Sprintf("https://%s/v1/auth/userpass/login/%s", hostPort, credential.Username)
-	} else {
-		url = fmt.Sprintf("http://%s/v1/auth/userpass/login/%s", hostPort, credential.Username)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, reqData)
+	req, err := newTargetRequest(ctx, target, http.MethodPost, "/v1/auth/userpass/login/"+credential.Username, reqData)
 	if err != nil {
 		return false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-
-	// Set Host header when the original input was a domain (not an IP).
-	// This ensures virtual-hosted services receive the correct Host.
-	if net.ParseIP(target.OriginalTarget) == nil {
-		host := target.OriginalTarget
-		if h, _, err2 := net.SplitHostPort(target.OriginalTarget); err2 == nil {
-			host = h
-		}
-		req.Host = host
-	}
 
 	resp, err := dialer.HTTPClient.Do(req)
 	if err != nil {
@@ -78,25 +59,9 @@ func VaultHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout t
 
 // VaultNoAuthHandler checks if Vault API is accessible without a token.
 func VaultNoAuthHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
-	hostPort := target.Addr()
-	scheme := "http"
-	if target.Encryption {
-		scheme = "https"
-	}
-
-	url := fmt.Sprintf("%s://%s/v1/sys/health", scheme, hostPort)
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := newTargetRequest(ctx, target, http.MethodGet, "/v1/sys/health", nil)
 	if err != nil {
 		return false, err
-	}
-
-	if net.ParseIP(target.OriginalTarget) == nil {
-		host := target.OriginalTarget
-		if h, _, err2 := net.SplitHostPort(target.OriginalTarget); err2 == nil {
-			host = h
-		}
-		req.Host = host
 	}
 
 	resp, err := dialer.HTTPClient.Do(req)

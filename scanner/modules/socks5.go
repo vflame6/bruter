@@ -3,6 +3,7 @@ package modules
 import (
 	"context"
 	"fmt"
+	"io"
 	"time"
 
 	"github.com/vflame6/bruter/utils"
@@ -27,7 +28,7 @@ func SOCKS5Handler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout 
 	}
 
 	resp := make([]byte, 2)
-	if _, err = utils.ReadFull(conn, resp); err != nil {
+	if _, err = io.ReadFull(conn, resp); err != nil {
 		return false, err
 	}
 	switch resp[1] {
@@ -55,7 +56,7 @@ func SOCKS5Handler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout 
 	}
 
 	authResp := make([]byte, 2)
-	if _, err = utils.ReadFull(conn, authResp); err != nil {
+	if _, err = io.ReadFull(conn, authResp); err != nil {
 		return false, err
 	}
 
@@ -83,7 +84,7 @@ func SOCKS5NoAuthHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, ti
 	}
 
 	resp := make([]byte, 2)
-	if _, err = utils.ReadFull(conn, resp); err != nil {
+	if _, err = io.ReadFull(conn, resp); err != nil {
 		return false, err
 	}
 

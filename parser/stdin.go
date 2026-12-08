@@ -7,6 +7,8 @@ import (
 	"io"
 	"strconv"
 	"strings"
+
+	"github.com/vflame6/bruter/scanner/modules"
 )
 
 // stdinEntry represents a union of supported JSON input formats.
@@ -158,28 +160,10 @@ func mapService(svc string, port int) string {
 			return m
 		}
 		// Some tools use the module name directly
-		if isKnownModule(svc) {
+		if _, ok := modules.Modules[svc]; ok {
 			return svc
 		}
 	}
 	// Fall back to port mapping
 	return portServiceMap[port]
-}
-
-// isKnownModule checks if a string is a valid bruter module name.
-// This list must match the keys in scanner/modules.Modules.
-func isKnownModule(name string) bool {
-	known := map[string]bool{
-		"amqp": true, "asterisk": true, "cisco": true, "cisco-enable": true,
-		"clickhouse": true, "cobaltstrike": true, "etcd": true, "ftp": true,
-		"http-basic": true, "imap": true, "irc": true, "ldap": true,
-		"ldaps": true, "mongo": true, "mssql": true, "mysql": true,
-		"pop3": true, "postgres": true, "rdp": true, "redis": true,
-		"rexec": true, "rlogin": true, "rsh": true, "rtsp": true,
-		"smb": true, "smpp": true, "smtp": true, "snmp": true,
-		"socks5": true, "ssh": true, "sshkey": true, "teamspeak": true,
-		"telnet": true, "vault": true, "vnc": true, "winrm": true,
-		"xmpp": true,
-	}
-	return known[name]
 }

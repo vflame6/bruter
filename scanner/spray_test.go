@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -652,5 +653,46 @@ func TestRunSprayWithSharedBudgetDoesNotResetPerRun(t *testing.T) {
 	}
 	if attempts != 1 {
 		t.Errorf("alice was tried %d times across 3 runs sharing a cap of 1, want 1", attempts)
+	}
+}
+
+// TestRunSprayKeepsATargetThatOnlyAnswersInPlaintext: the reachability probe
+// tries encryption first, and a service that only speaks plaintext must still
+// be sprayed, with the fallback remembered for the rounds that follow.
+func TestRunSprayKeepsATargetThatOnlyAnswersInPlaintext(t *testing.T) {
+	rec := &recorder{}
+	record := rec.handler()
+	registerTestModule(t, "spraytest-plaintext", modules.Module{
+		DefaultPort: 9,
+		Handler: func(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *modules.Target, cred *modules.Credential) (bool, error) {
+			if target.Encryption {
+				return false, errors.New("tls: first record does not look like a TLS handshake")
+			}
+			return record(ctx, dialer, timeout, target, cred)
+		},
+	})
+
+	s := newSprayScanner(&Options{
+		Parallel: 1, Threads: 1, Timeout: time.Second,
+		Delay:        time.Millisecond,
+		Order:        OrderPassword,
+		Spray:        true,
+		NoStats:      true,
+		UsernameList: []string{"alice"},
+		PasswordList: []string{"p1"},
+	})
+
+	if err := s.RunSpray(context.Background(), "spraytest-plaintext", "127.0.0.1:9"); err != nil {
+		t.Fatalf("RunSpray: %v", err)
+	}
+
+	var tried []string
+	for _, attempt := range rec.snapshot() {
+		if attempt.Username == "alice" {
+			tried = append(tried, attempt.Password)
+		}
+	}
+	if len(tried) != 1 || tried[0] != "p1" {
+		t.Errorf("alice was tried with %v, want [p1]: the plaintext-only target was dropped", tried)
 	}
 }
