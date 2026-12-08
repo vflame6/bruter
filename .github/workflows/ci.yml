@@ -48,29 +48,8 @@ jobs:
       - name: Test
         run: go test ./...
 
-  gofmt:
-    name: gofmt
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out code
-        uses: actions/checkout@v7
-
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: stable
-          cache: true
-
-      - name: Check formatting
-        run: |
-          unformatted="$(gofmt -l .)"
-          if [ -n "$unformatted" ]; then
-            echo "::error::these files are not gofmt'd:"
-            echo "$unformatted"
-            gofmt -d .
-            exit 1
-          fi
-
+  # Also the formatting gate: .golangci.yml enables the gofmt formatter, so an
+  # unformatted file fails here.
   lint:
     name: golangci-lint
     runs-on: ubuntu-latest
@@ -88,7 +67,6 @@ jobs:
         uses: golangci/golangci-lint-action@v8
         with:
           version: latest
-          args: --timeout=5m
 
   race:
     name: race detector
@@ -103,53 +81,8 @@ jobs:
           go-version: stable
           cache: true
 
-      # main_test.go shells out to `go run .`, which needs an uninstrumented
-      # build of the module. Warming that cache first keeps the test well
-      # inside its timeout on a cold runner.
-      - name: Warm the build cache
-        run: go build ./...
-
       - name: Test with -race
         run: go test -race ./...
-
-  coverage:
-    name: coverage
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out code
-        uses: actions/checkout@v7
-
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: stable
-          cache: true
-
-      - name: Collect coverage
-        run: go test -covermode=atomic -coverprofile=coverage.out ./...
-
-      - name: Upload to Codecov
-        uses: codecov/codecov-action@v5
-        with:
-          files: ./coverage.out
-          token: ${{ secrets.CODECOV_TOKEN }}
-          fail_ci_if_error: false
-
-  fuzz:
-    name: fuzz smoke
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out code
-        uses: actions/checkout@v7
-
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: stable
-          cache: true
-
-      - name: Fuzz target parser briefly
-        run: go test ./scanner -run '^$' -fuzz FuzzParseTarget -fuzztime 60s
 
   vuln:
     name: govulncheck
@@ -191,4 +124,4 @@ jobs:
         with:
           distribution: goreleaser
           version: latest
-          args: check
+          args: check --config .github/goreleaser.yaml

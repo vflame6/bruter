@@ -26,7 +26,10 @@ jobs:
         with:
           distribution: goreleaser
           version: latest
-          args: release --clean
+          # --config is load-bearing: the file is not at a path GoReleaser
+          # searches, and without the flag it falls back to its defaults
+          # instead of failing.
+          args: release --clean --config .github/goreleaser.yaml
         env:
           # Also used to commit Casks/bruter.rb back to this repo, which is
           # why the Homebrew tap needs no separate token.

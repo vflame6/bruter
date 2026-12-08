@@ -6,7 +6,6 @@
 
 <p align="center">
 <a href="https://github.com/vflame6/bruter/actions/workflows/ci.yml"><img src="https://github.com/vflame6/bruter/actions/workflows/ci.yml/badge.svg?branch=main"></a>
-<a href="https://codecov.io/gh/vflame6/bruter"><img src="https://codecov.io/gh/vflame6/bruter/branch/main/graph/badge.svg"></a>
 <a href="https://github.com/vflame6/bruter/releases"><img src="https://img.shields.io/github/release/vflame6/bruter"></a>
 <a href="https://github.com/vflame6/bruter/blob/main/LICENSE"><img src="https://img.shields.io/github/license/vflame6/bruter"></a>
 <a href="https://github.com/vflame6/bruter/issues"><img src="https://img.shields.io/badge/contributions-welcome-brightgreen.svg?style=flat"></a>

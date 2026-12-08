@@ -32,9 +32,9 @@ go test ./...
 golangci-lint run ./...     # config in .golangci.yml
 ```
 
-CI additionally runs `go test -race ./...`, a 60s fuzz pass over the target
-parser, `govulncheck`, and `goreleaser check`. It builds and tests on Linux,
-macOS and Windows against the Go floor and current stable.
+CI additionally runs `go test -race ./...`, `govulncheck`, and
+`goreleaser check --config .github/goreleaser.yaml`. It builds and tests on
+Linux, macOS and Windows against the Go floor and current stable.
 
 ## Repository layout
 
@@ -245,7 +245,7 @@ release commits the generated `Casks/bruter.rb` to `main` here, using the
 workflow's own `GITHUB_TOKEN`, so no personal access token is involved.
 
 That file is generated. Do not edit it by hand; change the `homebrew_casks`
-block in `.goreleaser.yaml` instead.
+block in `.github/goreleaser.yaml` instead.
 
 The trade-off is on the user's side. Homebrew's short form
 
