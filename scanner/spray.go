@@ -189,6 +189,23 @@ func (b *AccountBudget) reserve(username string) bool {
 	return true
 }
 
+// charge counts an attempt made before this run against username's
+// allowance. Unlike reserve it never refuses: the attempt has been made.
+func (b *AccountBudget) charge(username string) {
+	if b == nil || b.max <= 0 || username == "" {
+		return
+	}
+	key := accountKey(username)
+	if key == "" {
+		return
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	b.used[key]++
+}
+
 // refund hands back a reservation whose attempt never happened, so that a
 // round cut short by cancellation or --stop-on-success does not leave accounts
 // looking spent when they are not.
@@ -303,6 +320,17 @@ func (s *Scanner) RunSpray(ctx context.Context, command, targets string) error {
 	budget := s.Opts.AccountBudget
 	if budget == nil {
 		budget = NewAccountBudget(s.Opts.MaxAttemptsPerUser)
+		// The limit is on the campaign, and a campaign resumed from a
+		// checkpoint is the same one: what earlier runs spent stays spent. A
+		// budget the caller brought is left alone, as it has counted its
+		// earlier runs already.
+		s.chargeEarlierRuns(budget, all, rounds)
+
+		if budget.Max() > 0 && len(users) > 0 && budget.remaining(users) == 0 {
+			logger.Failf("nothing to spray: every account reached the per-user attempt limit of %d in earlier runs",
+				budget.Max())
+			return nil
+		}
 	}
 
 	reporting := s.begin(totalCreds)
@@ -381,6 +409,35 @@ func (s *Scanner) RunSpray(ctx context.Context, command, targets string) error {
 	}
 
 	return nil
+}
+
+// chargeEarlierRuns counts the attempts the --resume checkpoint holds against
+// the accounts they were made on, on every target of the campaign, reachable
+// now or not: the directory counted them either way.
+//
+// The checkpoint keeps hashes, so it can only be asked about the pairs of this
+// run. An attempt made with a credential that has since left the wordlists is
+// not found, and one that ended in an error was never recorded.
+func (s *Scanner) chargeEarlierRuns(budget *AccountBudget, targets []*modules.Target, rounds []sprayRound) {
+	if budget.Max() <= 0 || s.Opts.State == nil {
+		return
+	}
+
+	var attempts int
+	for _, round := range rounds {
+		for _, cred := range round.Creds {
+			for _, target := range targets {
+				if s.Opts.State.Done(target.OriginalTarget, s.Opts.Command, cred.Username, cred.Password) {
+					budget.charge(cred.Username)
+					attempts++
+				}
+			}
+		}
+	}
+	if attempts > 0 {
+		logger.Infof("the checkpoint holds %d attempt(s) of earlier runs; they count toward the per-user limit of %d",
+			attempts, budget.Max())
+	}
 }
 
 // orderLabel describes what is held constant per round, for log output.

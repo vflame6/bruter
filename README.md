@@ -126,8 +126,9 @@ Flags:
                                  tries all passwords for one user
       --jitter=0s                Random variation of up to this much, either
                                  way, applied to --delay between spray rounds
-      --max-attempts-per-user=0  Cap authentication attempts per username
-                                 across the whole run; aborts once every account
+      --max-attempts-per-user=0  Cap authentication attempts per username across
+                                 the whole campaign, attempts in a --resume
+                                 checkpoint included; aborts once every account
                                  reaches it. 0 to disable
       --domain=""                Active Directory or Kerberos realm for modules
                                  that need one (kerberos, kerberos-enum).

@@ -63,7 +63,7 @@ var (
 	sprayFlag              = app.Flag("spray", "Lockout-safe spraying: try one credential group against every user and host, then sleep --delay before the next").Default("false").Bool()
 	orderFlag              = app.Flag("order", "Credential ordering: 'password' tries one password across all users (default), 'user' tries all passwords for one user").Short('O').Default("password").Enum("password", "user")
 	jitterFlag             = app.Flag("jitter", "Random variation of up to this much, either way, applied to --delay between spray rounds").Default("0s").Duration()
-	maxAttemptsPerUserFlag = app.Flag("max-attempts-per-user", "Cap authentication attempts per username across the whole run; aborts once every account reaches it. 0 to disable").Default("0").Int()
+	maxAttemptsPerUserFlag = app.Flag("max-attempts-per-user", "Cap authentication attempts per username across the whole campaign, attempts in a --resume checkpoint included; aborts once every account reaches it. 0 to disable").Default("0").Int()
 
 	// directory flags
 	domainFlag = app.Flag("domain", "Active Directory or Kerberos realm for modules that need one (kerberos, kerberos-enum). Usernames written as user@REALM override it").Default("").String()

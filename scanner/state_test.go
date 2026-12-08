@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sync"
 	"testing"
@@ -346,51 +347,137 @@ func TestThreadHandlerAppliesPerAttemptDelayWhenNotSpraying(t *testing.T) {
 
 // --- resume interaction with the spray budget ---
 
-func TestRunSprayDoesNotSpendBudgetOnCheckpointedPairs(t *testing.T) {
-	store, err := OpenStateStore(tempCheckpoint(t))
+// checkpointWith returns the path of a checkpoint an earlier run left behind,
+// holding the given passwords as tried for alice on 127.0.0.1:9.
+func checkpointWith(t *testing.T, module string, passwords ...string) string {
+	t.Helper()
+	path := tempCheckpoint(t)
+	store, err := OpenStateStore(path)
+	if err != nil {
+		t.Fatalf("OpenStateStore: %v", err)
+	}
+	for _, password := range passwords {
+		store.Record("127.0.0.1:9", module, "alice", password)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// sprayFromCheckpoint runs a spray of the given accounts and passwords on the
+// checkpoint at path and returns the attempts made with those accounts.
+func sprayFromCheckpoint(t *testing.T, module, path string, opts Options) (*recorder, []recordedAttempt) {
+	t.Helper()
+	store, err := OpenStateStore(path)
 	if err != nil {
 		t.Fatalf("OpenStateStore: %v", err)
 	}
 	defer func() { _ = store.Close() }()
 
-	// alice:p1 was already tried last run. With a cap of 1 she must still get
-	// her one attempt, spent on p2 rather than wasted re-trying p1.
-	store.Record("127.0.0.1:9", "spraytest-resume", "alice", "p1")
-
 	rec := &recorder{}
-	registerTestModule(t, "spraytest-resume", modules.Module{
-		DefaultPort: 9, Handler: rec.handler(),
-		DefaultUsername: "svc", DefaultPassword: "svc",
+	registerTestModule(t, module, modules.Module{DefaultPort: 9, Handler: rec.handler()})
+
+	opts.Parallel, opts.Threads, opts.Timeout = 1, 1, time.Second
+	opts.Delay, opts.Spray, opts.NoStats = time.Millisecond, true, true
+	opts.State = store
+
+	s := newSprayScanner(&opts)
+	if err := returns(t, func() error { return s.RunSpray(context.Background(), module, "127.0.0.1:9") }); err != nil {
+		t.Fatalf("RunSpray: %v", err)
+	}
+	return rec, wordlistAttempts(rec, opts.UsernameList...)
+}
+
+// TestRunSprayCountsCheckpointedAttemptsAgainstTheLimit: the limit is on what
+// an account takes over the whole campaign, and a campaign resumed from a
+// checkpoint is still the same campaign. alice had her one attempt in the run
+// before; bob has had none.
+func TestRunSprayCountsCheckpointedAttemptsAgainstTheLimit(t *testing.T) {
+	path := checkpointWith(t, "spraytest-resume", "p1")
+
+	_, tried := sprayFromCheckpoint(t, "spraytest-resume", path, Options{
+		MaxAttemptsPerUser: 1,
+		UsernameList:       []string{"alice", "bob"},
+		PasswordList:       []string{"p1", "p2"},
 	})
 
-	s := newSprayScanner(&Options{
-		Parallel: 1, Threads: 1, Timeout: time.Second,
-		Delay:              time.Millisecond,
-		Order:              OrderPassword,
-		Spray:              true,
-		NoStats:            true,
+	want := []recordedAttempt{{Target: "127.0.0.1:9", Username: "bob", Password: "p1"}}
+	if !reflect.DeepEqual(tried, want) {
+		t.Fatalf("attempts = %+v, want %+v: alice spent her one attempt in the earlier run", tried, want)
+	}
+}
+
+// TestRunSprayLeavesAnAccountWhatTheCheckpointDidNotSpend: one of alice's two
+// attempts went in the earlier run, so one is left, and it goes on the first
+// password not tried yet.
+func TestRunSprayLeavesAnAccountWhatTheCheckpointDidNotSpend(t *testing.T) {
+	path := checkpointWith(t, "spraytest-resume-left", "p1")
+
+	_, tried := sprayFromCheckpoint(t, "spraytest-resume-left", path, Options{
+		MaxAttemptsPerUser: 2,
+		UsernameList:       []string{"alice"},
+		PasswordList:       []string{"p1", "p2", "p3"},
+	})
+
+	want := []recordedAttempt{{Target: "127.0.0.1:9", Username: "alice", Password: "p2"}}
+	if !reflect.DeepEqual(tried, want) {
+		t.Fatalf("attempts = %+v, want %+v", tried, want)
+	}
+}
+
+// TestRunSprayWithEveryAccountSpentContactsNoHost: with nothing left to try,
+// there is no reason to touch the hosts at all, the reachability probe
+// included.
+func TestRunSprayWithEveryAccountSpentContactsNoHost(t *testing.T) {
+	path := checkpointWith(t, "spraytest-resume-spent", "p1")
+
+	rec, _ := sprayFromCheckpoint(t, "spraytest-resume-spent", path, Options{
 		MaxAttemptsPerUser: 1,
 		UsernameList:       []string{"alice"},
 		PasswordList:       []string{"p1", "p2"},
-		State:              store,
 	})
 
-	if err := s.RunSpray(context.Background(), "spraytest-resume", "127.0.0.1:9"); err != nil {
-		t.Fatalf("RunSpray: %v", err)
+	if seen := rec.snapshot(); len(seen) != 0 {
+		t.Fatalf("the hosts were contacted %d time(s) (%+v) with no account left to try", len(seen), seen)
 	}
+}
 
-	var tried []string
-	for _, entry := range rec.snapshot() {
-		if entry.Username == "alice" {
-			tried = append(tried, entry.Password)
-		}
-	}
+// TestRunSprayWithoutALimitIgnoresTheCheckpointCount: with no limit set, what
+// the checkpoint holds only says which pairs to skip.
+func TestRunSprayWithoutALimitIgnoresTheCheckpointCount(t *testing.T) {
+	path := checkpointWith(t, "spraytest-resume-nolimit", "p1")
 
-	if len(tried) != 1 {
-		t.Fatalf("alice was tried %d times (%v), want exactly 1 under a cap of 1", len(tried), tried)
+	_, tried := sprayFromCheckpoint(t, "spraytest-resume-nolimit", path, Options{
+		UsernameList: []string{"alice"},
+		PasswordList: []string{"p1", "p2", "p3"},
+	})
+
+	want := []recordedAttempt{
+		{Target: "127.0.0.1:9", Username: "alice", Password: "p2"},
+		{Target: "127.0.0.1:9", Username: "alice", Password: "p3"},
 	}
-	if tried[0] != "p2" {
-		t.Errorf("alice's one attempt was spent on %q; p1 was already in the checkpoint", tried[0])
+	if !reflect.DeepEqual(tried, want) {
+		t.Fatalf("attempts = %+v, want %+v", tried, want)
+	}
+}
+
+// TestRunSprayLeavesACallersBudgetAsItIs: a caller that brings its own budget
+// does the counting across runs itself. Charging the checkpoint to it as well
+// would count the attempts of its earlier runs twice.
+func TestRunSprayLeavesACallersBudgetAsItIs(t *testing.T) {
+	path := checkpointWith(t, "spraytest-resume-shared", "p1")
+
+	_, tried := sprayFromCheckpoint(t, "spraytest-resume-shared", path, Options{
+		MaxAttemptsPerUser: 1,
+		AccountBudget:      NewAccountBudget(1),
+		UsernameList:       []string{"alice"},
+		PasswordList:       []string{"p1", "p2"},
+	})
+
+	want := []recordedAttempt{{Target: "127.0.0.1:9", Username: "alice", Password: "p2"}}
+	if !reflect.DeepEqual(tried, want) {
+		t.Fatalf("attempts = %+v, want %+v", tried, want)
 	}
 }
 

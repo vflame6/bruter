@@ -98,9 +98,11 @@ bruter kerberos -t dc01.corp.local --domain corp.local \
 - `--delay` must exceed the domain's lockout observation window, so each round
   starts with the counters reset. 30+ minutes is typical; ask, do not guess.
 - `--jitter` randomizes the pause. Must not exceed `--delay`.
-- `--max-attempts-per-user` caps attempts per account across the whole run and
-  aborts once every account hits it. Set it **below** the lockout threshold,
-  leaving the user room to log in normally.
+- `--max-attempts-per-user` caps attempts per account across the whole
+  campaign and aborts once every account hits it. Attempts recorded in a
+  `--resume` checkpoint count, so a resumed run does not start the count
+  again. Set it **below** the lockout threshold, leaving the user room to log
+  in normally.
 - `--order user` exists but empties one account's budget at a time. Do not use
   it against a live directory.
 
