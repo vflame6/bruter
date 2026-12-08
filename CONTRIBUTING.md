@@ -194,6 +194,10 @@ So that `bruter all -n scan.xml` picks the service up:
 - `parser/golden_test.go` asserts every `serviceMap` value resolves to a real
   module, so a typo there fails the build rather than silently dropping targets.
   There is nothing to add for it.
+- If you set `PasswordOnly`, add the module to the list in
+  `TestPasswordOnlyModulesAreTheOnesWithoutUserNames` (`main_test.go`). The
+  list is there so that the flag, which changes what the command line asks
+  for, is never set or dropped by accident.
 - If you extended a sample scan in `parser/testdata/`, regenerate the expected
   output and **read the diff** before committing it:
 

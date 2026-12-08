@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -338,18 +339,20 @@ func (o *Options) credentialPairs() int64 {
 func collapseCredentials(opts *Options, module *modules.Module) {
 	switch {
 	case module.EnumOnly:
-		users := opts.UsernameList
+		// Clipped so that appending copies the list once instead of writing
+		// into an array other copies of these options still share.
+		users := slices.Clip(opts.UsernameList)
 		for _, cred := range opts.ComboList {
-			users = append(users[:len(users):len(users)], cred.Username)
+			users = append(users, cred.Username)
 		}
 		opts.UsernameList = distinct(users)
 		opts.PasswordList = []string{""}
 		opts.ComboList = nil
 
 	case module.PasswordOnly:
-		passwords := opts.PasswordList
+		passwords := slices.Clip(opts.PasswordList)
 		for _, cred := range opts.ComboList {
-			passwords = append(passwords[:len(passwords):len(passwords)], cred.Password)
+			passwords = append(passwords, cred.Password)
 		}
 		opts.UsernameList = []string{""}
 		opts.PasswordList = distinct(passwords)

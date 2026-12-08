@@ -1,6 +1,7 @@
 package modules
 
 import (
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,7 +22,8 @@ func TestModuleRegistryEntriesAreRunnable(t *testing.T) {
 			}
 			// The help line is the command's description, and it states the
 			// port in prose: keep that in step with the port actually used.
-			if !strings.Contains(module.Help, "port "+strconv.Itoa(module.DefaultPort)) {
+			port := regexp.MustCompile(`\bport ` + strconv.Itoa(module.DefaultPort) + `\b`)
+			if !port.MatchString(module.Help) {
 				t.Errorf("Help = %q, want it to name the default port as %q", module.Help, "port "+strconv.Itoa(module.DefaultPort))
 			}
 		})

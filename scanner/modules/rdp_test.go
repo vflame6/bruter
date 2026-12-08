@@ -20,8 +20,10 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf16"
@@ -106,7 +108,8 @@ type fakeNLA struct {
 	user, domain, password string
 	selectedProtocol       uint32 // answer to the X.224 negotiation; 2 is NLA
 	credSSPVersion         int
-	hangUpOnBadLogon       bool // pre-version-3 servers drop the connection instead of sending an error code
+	hangUpOnBadLogon       bool   // drop the connection on a bad logon instead of sending an error code
+	refusalCode            uint32 // NTSTATUS sent for a bad logon; zero means STATUS_LOGON_FAILURE
 
 	certificate tls.Certificate
 	publicKey   []byte // the subjectPublicKey bits clients have to bind to
@@ -280,8 +283,13 @@ func (f *fakeNLA) serve(raw net.Conn) {
 		if f.hangUpOnBadLogon {
 			return
 		}
-		// STATUS_LOGON_FAILURE, which is 0xC000006D as an unsigned NTSTATUS.
-		writeWireTSRequest(conn, wireTSRequest{Version: f.credSSPVersion, ErrorCode: int(int32(-1073741715))})
+		code := f.refusalCode
+		if code == 0 {
+			code = 0xC000006D // STATUS_LOGON_FAILURE
+		}
+		// An NTSTATUS has its top bit set, so as an ASN.1 INTEGER of four
+		// bytes it is a negative number.
+		writeWireTSRequest(conn, wireTSRequest{Version: f.credSSPVersion, ErrorCode: int(int32(code))})
 		return
 	}
 
@@ -600,5 +608,78 @@ func TestRDPHandlerReportsAServerThatIsNotRDP(t *testing.T) {
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		t.Errorf("handler waited for a timeout instead of rejecting the reply: %v", err)
+	}
+}
+
+// TestRDPHandlerReadsTheServersStatusCode: the code a server refuses a logon
+// with says more than "no". Some codes are only ever returned for the right
+// password, and an unknown one is not a verdict on the password at all.
+func TestRDPHandlerReadsTheServersStatusCode(t *testing.T) {
+	cases := []struct {
+		name    string
+		code    uint32
+		want    bool
+		wantErr bool
+	}{
+		{"logon failure", 0xC000006D, false, false},
+		{"wrong password", 0xC000006A, false, false},
+		{"no such user", 0xC0000064, false, false},
+		{"logon denied, as SSPI words it", 0x8009030C, false, false},
+		// The password was right; the account just cannot log on with it.
+		{"password expired", 0xC0000071, true, false},
+		{"password must change", 0xC0000224, true, false},
+		{"account restriction", 0xC000006E, true, false},
+		// The account is out of use, whatever the password.
+		{"account disabled", 0xC0000072, false, false},
+		{"account locked out", 0xC0000234, false, false},
+		// Not about the credential: NTLM is blocked on this server.
+		{"an unrelated status", 0xC0000418, false, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newFakeNLA(t)
+			server.refusalCode = tc.code
+
+			// The fake refuses this password; the code it refuses with is what
+			// the handler has to interpret.
+			ok, err := attempt(t, RDPHandler, server.target(), "alice", "not-the-password")
+			if ok != tc.want || (err != nil) != tc.wantErr {
+				t.Errorf("status 0x%08X: handler returned (%v, %v), want (%v, error: %v)", tc.code, ok, err, tc.want, tc.wantErr)
+			}
+			if tc.wantErr && err != nil && !strings.Contains(err.Error(), fmt.Sprintf("0x%08X", tc.code)) {
+				t.Errorf("error = %v, want it to name the status 0x%08X", err, tc.code)
+			}
+		})
+	}
+}
+
+// TestRefusedByClosingRecognisesHowServersHangUp covers the ways a server that
+// sends no status code turns a logon down: by closing the connection, by
+// resetting it, or with the TLS alert access_denied.
+func TestRefusedByClosingRecognisesHowServersHangUp(t *testing.T) {
+	remoteAlert := func(text string) error {
+		// The shape crypto/tls gives an alert received from the peer.
+		return &net.OpError{Op: "remote error", Err: errors.New(text)}
+	}
+	timeout := &net.OpError{Op: "read", Err: os.ErrDeadlineExceeded}
+
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"connection closed", io.EOF, true},
+		{"connection closed mid-record", io.ErrUnexpectedEOF, true},
+		{"connection reset", &net.OpError{Op: "read", Err: syscall.ECONNRESET}, true},
+		{"connection reset, as Windows numbers it", &net.OpError{Op: "read", Err: syscall.Errno(10054)}, true},
+		{"TLS alert access_denied", remoteAlert("tls: access denied"), true},
+		{"another TLS alert", remoteAlert("tls: internal error"), false},
+		{"timeout", timeout, false},
+	}
+	for _, tc := range cases {
+		if got := refusedByClosing(tc.err); got != tc.want {
+			t.Errorf("%s: refusedByClosing(%v) = %v, want %v", tc.name, tc.err, got, tc.want)
+		}
 	}
 }

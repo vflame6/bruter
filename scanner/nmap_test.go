@@ -4,7 +4,9 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,7 +36,9 @@ func writeScan(t *testing.T, content string) string {
 // stubModules swaps the handlers of real modules for the duration of a test. A
 // scan file can only name real services, so this is what lets the scheduling
 // around them run without opening a connection. Vulnerability checks and
-// default credentials are dropped because they carry handlers of their own.
+// default credentials are dropped because they carry handlers of their own,
+// and the default pair is blanked so that the reachability probe's attempt is
+// the same empty credential whatever the registry holds.
 func stubModules(t *testing.T, handler modules.ModuleHandler, names ...string) {
 	t.Helper()
 	for _, name := range names {
@@ -46,6 +50,7 @@ func stubModules(t *testing.T, handler modules.ModuleHandler, names ...string) {
 		stub.Handler = handler
 		stub.VulnChecks = nil
 		stub.DefaultCreds = nil
+		stub.DefaultUsername, stub.DefaultPassword = "", ""
 		modules.Modules[name] = stub
 		t.Cleanup(func() { modules.Modules[name] = original })
 	}
@@ -341,5 +346,83 @@ func TestGroupByHost_SSHKeyNoDoubleExpansion(t *testing.T) {
 	}
 	if sshkeyCount != 1 {
 		t.Errorf("expected exactly 1 sshkey entry, got %d", sshkeyCount)
+	}
+}
+
+// TestAllModeGivesEachKindOfModuleTheCredentialsItReads: one -u and one -p
+// serve every service found, and each module has to get them in its own shape.
+func TestAllModeGivesEachKindOfModuleTheCredentialsItReads(t *testing.T) {
+	key := filepath.Join(t.TempDir(), "id_test")
+	if err := os.WriteFile(key, []byte("-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := &recorder{}
+	stubModules(t, rec.handler(), "ssh", "sshkey", "vnc", "smtp-enum")
+
+	s := newAllModeScanner(&Options{Usernames: "root", Passwords: key})
+	input := strings.NewReader(strings.Join([]string{
+		`{"host":"192.0.2.3","port":22,"service":"ssh"}`,
+		`{"host":"192.0.2.4","port":22,"service":"sshkey"}`,
+		`{"host":"192.0.2.5","port":5900,"service":"vnc"}`,
+		`{"host":"192.0.2.6","port":25,"service":"smtp-enum"}`,
+	}, "\n"))
+	if err := returns(t, func() error { return s.RunStdin(context.Background(), input) }); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+
+	keyLines := []string{"-----BEGIN OPENSSH PRIVATE KEY-----", "AAAA", "-----END OPENSSH PRIVATE KEY-----"}
+
+	// A password module reads the file as a wordlist.
+	if got := triedOn(rec, "192.0.2.3:22", "root"); !reflect.DeepEqual(got, keyLines) {
+		t.Errorf("ssh tried %q for root, want the file's lines %q", got, keyLines)
+	}
+	// sshkey reads the same file as one key.
+	if got := triedOn(rec, "192.0.2.4:22", "root"); !reflect.DeepEqual(got, []string{key}) {
+		t.Errorf("sshkey tried %q for root, want the key file path", got)
+	}
+	// A module without user names tries each password once, with no username.
+	// The blank attempt in front is the reachability probe.
+	if got := triedOn(rec, "192.0.2.5:5900", ""); !reflect.DeepEqual(got, append([]string{""}, keyLines...)) {
+		t.Errorf("vnc tried %q with no username, want the probe and then each line once", got)
+	}
+	if got := triedOn(rec, "192.0.2.5:5900", "root"); got != nil {
+		t.Errorf("vnc was given the username root: %q", got)
+	}
+	// An enumeration module tries each account once, with no password.
+	if got := triedOn(rec, "192.0.2.6:25", "root"); !reflect.DeepEqual(got, []string{""}) {
+		t.Errorf("smtp-enum tried %q for root, want one attempt with no password", got)
+	}
+}
+
+// TestAllModeWithADelayRunsOneAttemptAtATime: --delay promises a pause between
+// attempts, which several threads per service would turn into a pause between
+// bursts.
+func TestAllModeWithADelayRunsOneAttemptAtATime(t *testing.T) {
+	var running, peak atomic.Int32
+	stubModules(t, func(_ context.Context, _ *utils.ProxyAwareDialer, _ time.Duration, _ *modules.Target, _ *modules.Credential) (bool, error) {
+		now := running.Add(1)
+		for {
+			seen := peak.Load()
+			if now <= seen || peak.CompareAndSwap(seen, now) {
+				break
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+		running.Add(-1)
+		return false, nil
+	}, "ssh")
+
+	s := newAllModeScanner(&Options{
+		Usernames: "root",
+		Passwords: writeScan(t, "p1\np2\np3\np4\np5\np6\n"),
+		Threads:   4,
+		Delay:     time.Millisecond,
+	})
+	if err := returns(t, func() error { return s.RunStdin(context.Background(), strings.NewReader("192.0.2.3:22\n")) }); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if got := peak.Load(); got != 1 {
+		t.Errorf("up to %d attempts ran at once against one service with --delay set, want 1", got)
 	}
 }

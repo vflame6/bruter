@@ -12,6 +12,16 @@ import (
 // Supports plain LDAP (port 389) and LDAPS (port 636) with TLS.
 // Routes connections through ProxyAwareDialer for SOCKS5 proxy support.
 func LDAPHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
+	// A DN with an empty password is an "unauthenticated bind" (RFC 4513,
+	// 5.1.2). Servers either refuse it for any DN or accept it for any DN and
+	// treat the session as anonymous, so its outcome says nothing about the
+	// account named, and it is not sent. No DN and no password is the
+	// anonymous bind proper, which is a real question to put to a server.
+	anonymous := credential.Username == "" && credential.Password == ""
+	if credential.Password == "" && !anonymous {
+		return false, nil
+	}
+
 	addr := target.Addr()
 
 	netConn, err := dialer.DialAutoContext(ctx, "tcp", addr, target.Encryption)
@@ -30,7 +40,12 @@ func LDAPHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout ti
 
 	conn.SetTimeout(timeout)
 
-	if err = conn.Bind(credential.Username, credential.Password); err == nil {
+	if anonymous {
+		err = conn.UnauthenticatedBind("")
+	} else {
+		err = conn.Bind(credential.Username, credential.Password)
+	}
+	if err == nil {
 		return true, nil
 	}
 

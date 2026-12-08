@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/vflame6/bruter/logger"
 	"github.com/vflame6/bruter/utils"
 )
 
@@ -64,7 +65,7 @@ func RDPHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout tim
 		return false, fmt.Errorf("rdp: tls handshake: %w", err)
 	}
 
-	return credSSPLogon(tlsConn, domain, username, credential.Password)
+	return credSSPLogon(tlsConn, target.Addr(), domain, username, credential.Password)
 }
 
 // rdpRequestNLA sends the X.224 Connection Request asking for Network Level
@@ -189,9 +190,11 @@ func readTSRequest(conn net.Conn) (tsRequest, error) {
 // The client sends an NTLM NEGOTIATE, receives the CHALLENGE, and answers with
 // the AUTHENTICATE message together with proof, sealed under the new NTLM
 // session, that it is talking to the holder of the TLS certificate. A server
-// that accepts the logon replies with its own sealed proof; one that rejects
-// it replies with an error code or, before CredSSP version 3, hangs up.
-func credSSPLogon(conn *tls.Conn, domain, username, password string) (bool, error) {
+// that accepts the logon replies with its own sealed proof. One that rejects
+// it replies with a status code, or says nothing and ends the connection.
+//
+// where names the server in log lines about what a status code revealed.
+func credSSPLogon(conn *tls.Conn, where, domain, username, password string) (bool, error) {
 	serverKey, err := tlsSubjectPublicKey(conn)
 	if err != nil {
 		return false, err
@@ -238,17 +241,73 @@ func credSSPLogon(conn *tls.Conn, domain, username, password string) (bool, erro
 
 	verdict, err := readTSRequest(conn)
 	switch {
-	case err != nil && hungUp(err):
-		// How a server without CredSSP error codes refuses a logon.
+	case err != nil && refusedByClosing(err):
+		// A server that sends no status code turns a logon down by ending the
+		// connection. That is also what a connection cut for any other reason
+		// looks like here, and the two cannot be told apart.
 		return false, nil
 	case err != nil:
 		return false, fmt.Errorf("credssp: reading the server's verdict: %w", err)
 	case verdict.ErrorCode != 0:
-		return false, nil
+		account := username
+		if domain != "" {
+			account = domain + `\` + username
+		}
+		return logonStatusVerdict(uint32(verdict.ErrorCode), where, account)
 	case len(verdict.PubKeyAuth) > 0:
 		return true, nil
 	default:
 		return false, errors.New("credssp: the server's reply neither accepts nor refuses the logon")
+	}
+}
+
+// Status codes a server refuses a logon with (MS-ERREF 2.3.1).
+const (
+	statusNoSuchUser         = 0xC0000064
+	statusWrongPassword      = 0xC000006A
+	statusLogonFailure       = 0xC000006D
+	statusAccountRestriction = 0xC000006E
+	statusInvalidLogonHours  = 0xC000006F
+	statusInvalidWorkstation = 0xC0000070
+	statusPasswordExpired    = 0xC0000071
+	statusAccountDisabled    = 0xC0000072
+	statusAccountExpired     = 0xC0000193
+	statusPasswordMustChange = 0xC0000224
+	statusAccountLockedOut   = 0xC0000234
+
+	// SEC_E_LOGON_DENIED, the same refusal as the security package words it.
+	secLogonDenied = 0x8009030C
+)
+
+// logonStatusVerdict turns the status a server refused a logon with into a
+// handler result. Windows checks the password before it checks whether the
+// account may log on, so several refusals are only ever given for the right
+// password; those are reported as the valid credentials they are, with a line
+// saying why the logon still failed.
+func logonStatusVerdict(status uint32, where, account string) (bool, error) {
+	switch status {
+	case statusLogonFailure, statusWrongPassword, statusNoSuchUser, secLogonDenied:
+		return false, nil
+
+	case statusPasswordExpired, statusPasswordMustChange:
+		logger.Successf("%s: %s password is correct but has expired or must be changed", where, account)
+		return true, nil
+	case statusAccountRestriction, statusInvalidLogonHours, statusInvalidWorkstation:
+		logger.Successf("%s: %s password is correct, but the account may not log on here (blank password, logon hours or workstation restriction)", where, account)
+		return true, nil
+
+	case statusAccountDisabled, statusAccountExpired:
+		logger.Failf("%s: account %s is disabled or expired", where, account)
+		return false, nil
+	case statusAccountLockedOut:
+		logger.Failf("%s: account %s is locked out", where, account)
+		return false, nil
+
+	default:
+		// Not a statement about the credential: NTLM turned off, a policy
+		// restriction, a fault in the exchange. Counting it as a wrong
+		// password would work through the whole wordlist unnoticed.
+		return false, fmt.Errorf("credssp: the server refused the logon with status 0x%08X", status)
 	}
 }
 
@@ -270,7 +329,24 @@ func tlsSubjectPublicKey(conn *tls.Conn) ([]byte, error) {
 	return info.PublicKey.RightAlign(), nil
 }
 
-// hungUp reports whether a read failed because the peer closed the connection.
-func hungUp(err error) bool {
-	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET)
+// refusedByClosing reports whether a read failed in one of the ways a server
+// ends a connection to turn a logon down: closing it, resetting it, or sending
+// the TLS alert access_denied, which is what Windows versions without CredSSP
+// status codes do.
+func refusedByClosing(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+
+	// A reset is ECONNRESET, except on Windows, where sockets report
+	// WSAECONNRESET, a different number.
+	const wsaConnectionReset = syscall.Errno(10054)
+	var errno syscall.Errno
+	if errors.As(err, &errno) && (errno == syscall.ECONNRESET || errno == wsaConnectionReset) {
+		return true
+	}
+
+	// crypto/tls reports an alert from the peer as a "remote error".
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "remote error" && strings.Contains(opErr.Err.Error(), "access denied")
 }

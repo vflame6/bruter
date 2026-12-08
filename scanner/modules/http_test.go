@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -115,8 +116,8 @@ var statusModules = []struct {
 	want          seen
 	valid         []int
 }{
-	{"http-basic", HTTPBasicHandler, true, seen{Method: "GET", URI: "/"}, []int{200, 302}},
-	{"http-basic no-auth", HTTPBasicNoAuthHandler, false, seen{Method: "GET", URI: "/"}, []int{200, 302}},
+	{"http-basic", HTTPBasicHandler, true, seen{Method: "GET", URI: "/"}, []int{200}},
+	{"http-basic no-auth", HTTPBasicNoAuthHandler, false, seen{Method: "GET", URI: "/"}, []int{200}},
 	{"couchdb", CouchDBHandler, true, seen{Method: "GET", URI: "/_session"}, []int{200}},
 	{"couchdb no-auth", CouchDBNoAuthHandler, false, seen{Method: "GET", URI: "/_session"}, []int{200}},
 	{"influxdb", InfluxDBHandler, true, seen{Method: "GET", URI: "/query?q=SHOW+DATABASES"}, []int{200}},
@@ -330,8 +331,8 @@ func TestHTTPFormHandlerPostsTheLoginFormWithItsDefaults(t *testing.T) {
 		want    bool
 		wantErr bool
 	}{
-		{"redirected after login", 302, true, false},
 		{"unauthorized", 401, false, false},
+		{"forbidden", 403, false, false},
 		// A plain 200 could be either the application or the login page again.
 		{"page served again", 200, false, true},
 	}
@@ -424,4 +425,170 @@ func TestHTTPFormHandlerHonoursItsOptions(t *testing.T) {
 			}
 		})
 	}
+}
+
+// --- redirects ---
+
+// sessionApp is a login form the way most applications build one: the POST is
+// answered with a redirect, to the landing page with a session cookie when the
+// logon worked and back to the form when it did not. With flash, the error
+// text travels in a cookie too; without, in the query string.
+func sessionApp(t *testing.T, flash bool) *httptest.Server {
+	t.Helper()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			if r.PostFormValue("username") == "alice" && r.PostFormValue("password") == "Autumn2026!" {
+				http.SetCookie(w, &http.Cookie{Name: "session", Value: "good"})
+				http.Redirect(w, r, "/home", http.StatusFound)
+				return
+			}
+			if flash {
+				http.SetCookie(w, &http.Cookie{Name: "flash", Value: "bad"})
+				http.Redirect(w, r, "/login", http.StatusFound)
+			} else {
+				http.Redirect(w, r, "/login?error=1", http.StatusFound)
+			}
+			return
+		}
+		if c, err := r.Cookie("flash"); r.URL.Query().Get("error") == "1" || (err == nil && c.Value == "bad") {
+			_, _ = io.WriteString(w, "<p>Invalid credentials</p>")
+		}
+		_, _ = io.WriteString(w, "<form>Please sign in</form>")
+	})
+	mux.HandleFunc("/home", func(w http.ResponseWriter, r *http.Request) {
+		if c, err := r.Cookie("session"); err != nil || c.Value != "good" {
+			http.Redirect(w, r, "/login", http.StatusFound)
+			return
+		}
+		_, _ = io.WriteString(w, "<h1>Welcome back</h1>")
+	})
+
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	return server
+}
+
+// targetFor points at an httptest server the way the scanner would.
+func targetFor(t *testing.T, server *httptest.Server, original string) *Target {
+	t.Helper()
+	stub := &httpStub{server: server}
+	if original == "" {
+		original = "127.0.0.1:" + stub.port()
+	}
+	return stub.target(t, original, false)
+}
+
+func TestHTTPFormHandlerFollowsTheLoginLikeABrowser(t *testing.T) {
+	cases := []struct {
+		name   string
+		flash  bool
+		extras map[string]string
+	}{
+		{"no marker: landing somewhere other than the form is a logon", false, nil},
+		{"success text on the landing page", false, map[string]string{FormSuccessKey: "Welcome back"}},
+		{"failure text on the page the form sends back to", false, map[string]string{FormFailKey: "Invalid credentials"}},
+		{"failure text kept in the session", true, map[string]string{FormFailKey: "Invalid credentials"}},
+	}
+
+	for _, tc := range cases {
+		for password, want := range map[string]bool{"Autumn2026!": true, "Winter2026!": false} {
+			t.Run(tc.name+"/"+password, func(t *testing.T) {
+				target := targetFor(t, sessionApp(t, tc.flash), "")
+				for key, value := range tc.extras {
+					target.SetExtra(key, value)
+				}
+
+				ok, err := HTTPFormHandler(context.Background(), testDialer(t), 2*time.Second, target,
+					&Credential{Username: "alice", Password: password})
+				if ok != want || err != nil {
+					t.Errorf("handler returned (%v, %v), want (%v, nil)", ok, err, want)
+				}
+			})
+		}
+	}
+}
+
+// basicAuthBehindARedirect answers / with a redirect to where, and serves /app/
+// behind HTTP Basic authentication for alice.
+func basicAuthBehindARedirect(t *testing.T, where string) *httptest.Server {
+	t.Helper()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, where, http.StatusFound)
+	})
+	mux.HandleFunc("/app/", func(w http.ResponseWriter, r *http.Request) {
+		if user, pass, ok := r.BasicAuth(); !ok || user != "alice" || pass != "Autumn2026!" {
+			w.Header().Set("WWW-Authenticate", `Basic realm="app"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = io.WriteString(w, "ok")
+	})
+
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	return server
+}
+
+// TestHTTPBasicHandlerFollowsRedirectsOnlyOnTheTarget: a redirect within the
+// site is followed with the credential still attached. One that leads to
+// another host or scheme is a different service: following it would either
+// drop the credential, and call every password wrong, or hand it to a host
+// nobody asked to test.
+func TestHTTPBasicHandlerFollowsRedirectsOnlyOnTheTarget(t *testing.T) {
+	t.Run("within the site", func(t *testing.T) {
+		for password, want := range map[string]bool{"Autumn2026!": true, "Winter2026!": false} {
+			target := targetFor(t, basicAuthBehindARedirect(t, "/app/"), "")
+			ok, err := attempt(t, HTTPBasicHandler, target, "alice", password)
+			if ok != want || err != nil {
+				t.Errorf("password %q: handler returned (%v, %v), want (%v, nil)", password, ok, err, want)
+			}
+		}
+	})
+
+	t.Run("within the site, by the name the target was given as", func(t *testing.T) {
+		server := basicAuthBehindARedirect(t, "placeholder")
+		port := (&httpStub{server: server}).port()
+		// The application redirects to its own name; the connection must stay
+		// on the address under test.
+		server.Config.Handler = redirectRootTo(server.Config.Handler, "http://intranet.example:"+port+"/app/")
+		target := targetFor(t, server, "intranet.example:"+port)
+
+		if ok, err := attempt(t, HTTPBasicHandler, target, "alice", "Autumn2026!"); !ok || err != nil {
+			t.Errorf("handler returned (%v, %v), want (true, nil)", ok, err)
+		}
+	})
+
+	t.Run("to another host", func(t *testing.T) {
+		var elsewhere atomic.Int32
+		other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { elsewhere.Add(1) }))
+		t.Cleanup(other.Close)
+		// Same machine, but a different port is a different service.
+		target := targetFor(t, basicAuthBehindARedirect(t, other.URL+"/app/"), "")
+
+		ok, err := attempt(t, HTTPBasicHandler, target, "alice", "Autumn2026!")
+		if ok || err == nil {
+			t.Fatalf("handler returned (%v, %v), want an error naming the redirect", ok, err)
+		}
+		if !strings.Contains(err.Error(), other.URL) {
+			t.Errorf("error = %v, want it to name %s", err, other.URL)
+		}
+		if n := elsewhere.Load(); n != 0 {
+			t.Errorf("%d request(s) were sent to the host the redirect named", n)
+		}
+	})
+}
+
+// redirectRootTo wraps a handler so that / redirects to where instead.
+func redirectRootTo(next http.Handler, where string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			http.Redirect(w, r, where, http.StatusFound)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }

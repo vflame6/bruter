@@ -2,11 +2,13 @@ package modules
 
 import (
 	"context"
+	"errors"
 	"net"
 	"strings"
 	"time"
 
 	"github.com/vflame6/bruter/utils"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	etcd "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
@@ -51,13 +53,18 @@ func EtcdHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout ti
 	case err == nil:
 		// successful connection and authentication
 		return true, nil
-	case strings.Contains(err.Error(), "etcdserver:"):
-		// The server answered and turned the credential down (or has
-		// authentication switched off, which leaves nothing to log in to).
+	case errors.Is(err, rpctypes.ErrAuthFailed), errors.Is(err, rpctypes.ErrUserEmpty):
+		// The server judged the credential and turned it down.
+		return false, nil
+	case errors.Is(err, rpctypes.ErrAuthNotEnabled):
+		// The server answered, but it has no logins: no credential is valid
+		// here because none is needed. That is the no-auth check's finding to
+		// report, and saying "reachable, not accepted" is what lets it run.
 		return false, nil
 	default:
-		// Nothing answered as etcd: a dead port, a failed TLS handshake, a
-		// timeout. That says nothing about the password.
+		// Everything else says nothing about the password: a dead port, a
+		// failed TLS handshake, a timeout, or a member that is overloaded,
+		// stopping or without a leader.
 		return false, err
 	}
 }

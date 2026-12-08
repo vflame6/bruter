@@ -3,7 +3,9 @@ package modules
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
+	"sync/atomic"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -12,6 +14,11 @@ import (
 
 // AMQPHandler is an implementation of ModuleHandler for AMQP service
 func AMQPHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
+	var (
+		socket   net.Conn
+		timedOut atomic.Bool
+	)
+
 	config := amqp.Config{
 		// Passed here rather than inside the URI, where a password containing
 		// @, / or : would have to be escaped to survive parsing.
@@ -28,7 +35,8 @@ func AMQPHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout ti
 				_ = conn.Close()
 				return nil, err
 			}
-			return conn, nil
+			socket = &deadlineWatch{Conn: conn, hit: &timedOut}
+			return socket, nil
 		},
 	}
 
@@ -40,17 +48,43 @@ func AMQPHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout ti
 		config.TLSClientConfig = utils.GetTLSConfig()
 	}
 
-	conn, err := amqp.DialConfig(scheme+"://"+target.Addr()+"/", config)
-	if err != nil {
-		if errors.Is(err, amqp.ErrCredentials) {
-			// failed authentication
+	if _, err := amqp.DialConfig(scheme+"://"+target.Addr()+"/", config); err != nil {
+		var refusal *amqp.Error
+		switch {
+		case timedOut.Load():
+			// The library reports anything that goes wrong right after the
+			// logon as bad credentials, a timeout included. A broker that did
+			// not answer has not judged the password.
+			return false, fmt.Errorf("amqp: no answer from the broker within %s: %w", timeout, err)
+		case errors.As(err, &refusal) && refusal.Code == amqp.AccessRefused:
+			// failed authentication: the broker said so, or hung up on the
+			// logon, which is how brokers refused before they said so
 			return false, nil
+		default:
+			// failed connection
+			return false, err
 		}
-		// failed connection
-		return false, err
 	}
 
-	// successful authentication
-	_ = conn.Close()
+	// Successful authentication. The socket is dropped rather than closed the
+	// AMQP way: the verdict is in, and the polite close waits for an answer
+	// the broker is free never to send.
+	_ = socket.Close()
 	return true, nil
+}
+
+// deadlineWatch is a connection that remembers whether a read ran into its
+// deadline.
+type deadlineWatch struct {
+	net.Conn
+	hit *atomic.Bool
+}
+
+func (c *deadlineWatch) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		c.hit.Store(true)
+	}
+	return n, err
 }

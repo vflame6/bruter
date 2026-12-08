@@ -2,6 +2,7 @@ package modules
 
 import (
 	"context"
+	"net"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -22,21 +23,18 @@ func RedisHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout t
 
 	// Create the Redis client options
 	options := &redis.Options{
-		Addr:         addr,               // Redis server address
-		Dialer:       dialer.DialContext, // Set the custom dialer function
+		Addr: addr, // Redis server address
+		// TLS is done here: go-redis applies its TLSConfig option only in its
+		// own dialer and ignores it once a custom one is set.
+		Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return dialer.DialAutoContext(ctx, network, addr, target.Encryption)
+		},
 		DB:           0,
 		Username:     credential.Username,
+		Password:     credential.Password,
 		MaxRetries:   -1,
 		ReadTimeout:  timeout,
 		WriteTimeout: timeout,
-	}
-
-	if credential.Password != "" {
-		options.Password = credential.Password
-	}
-
-	if target.Encryption {
-		options.TLSConfig = utils.GetTLSConfig()
 	}
 
 	client := redis.NewClient(options)

@@ -44,6 +44,72 @@ func newTargetRequest(ctx context.Context, target *Target, method, path string, 
 	return req, nil
 }
 
+// maxRedirects is how many redirects one attempt follows before giving up.
+const maxRedirects = 5
+
+// targetClient returns the HTTP client for one attempt. It is the dialer's
+// client with a redirect policy of its own.
+//
+// A redirect is followed only while it stays on the server under test: same
+// scheme, and either the address the request went to or the name it was sent
+// under. It is then sent to that same address, under the same name and with
+// the same credential, the way a browser carries on within a site.
+//
+// Any other redirect names a different service. Following it would either lose
+// the credential on the way, so that every password looks wrong, or deliver it
+// to a host nobody asked to test. It ends the attempt with an error that says
+// where the redirect pointed.
+//
+// jar, if not nil, carries cookies from one request of the attempt to the next.
+func targetClient(dialer *utils.ProxyAwareDialer, jar http.CookieJar) *http.Client {
+	shared := dialer.HTTPClient
+	return &http.Client{
+		Transport: shared.Transport,
+		Timeout:   shared.Timeout,
+		Jar:       jar,
+		CheckRedirect: func(next *http.Request, via []*http.Request) error {
+			first := via[0]
+			if len(via) > maxRedirects {
+				return fmt.Errorf("gave up after %d redirects", maxRedirects)
+			}
+
+			onTarget := next.URL.Scheme == first.URL.Scheme &&
+				(sameAuthority(next.URL.Host, first.URL.Host, next.URL.Scheme) || sameAuthority(next.URL.Host, first.Host, next.URL.Scheme))
+			if !onTarget {
+				return fmt.Errorf("redirected to %s, which is another host or scheme; test that address instead", next.URL)
+			}
+
+			next.URL.Host = first.URL.Host
+			next.Host = first.Host
+			if authorization := first.Header.Get("Authorization"); authorization != "" {
+				next.Header.Set("Authorization", authorization)
+			}
+			return nil
+		},
+	}
+}
+
+// sameAuthority reports whether two host[:port] values name the same endpoint
+// under a scheme, a missing port meaning the scheme's default.
+func sameAuthority(a, b, scheme string) bool {
+	split := func(authority string) (host, port string) {
+		host = authority
+		if h, p, err := net.SplitHostPort(authority); err == nil {
+			host, port = h, p
+		}
+		if port == "" {
+			port = "80"
+			if scheme == "https" {
+				port = "443"
+			}
+		}
+		return strings.ToLower(strings.Trim(host, "[]")), port
+	}
+	hostA, portA := split(a)
+	hostB, portB := split(b)
+	return hostA == hostB && portA == portB
+}
+
 // httpProbe is an HTTP request whose status code alone says whether it was let
 // in. It serves the modules that sit behind HTTP Basic authentication.
 type httpProbe struct {
@@ -80,7 +146,7 @@ func (p httpProbe) try(ctx context.Context, dialer *utils.ProxyAwareDialer, targ
 		req.SetBasicAuth(credential.Username, credential.Password)
 	}
 
-	resp, err := dialer.HTTPClient.Do(req)
+	resp, err := targetClient(dialer, nil).Do(req)
 	if err != nil {
 		return false, err
 	}

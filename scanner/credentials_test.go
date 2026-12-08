@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -284,6 +285,40 @@ func TestRunTriesEachPasswordOnceForAPasswordOnlyModule(t *testing.T) {
 	for _, password := range []string{"p1", "p2"} {
 		if tried[password] != 1 {
 			t.Errorf("password %q was tried %d time(s), want 1", password, tried[password])
+		}
+	}
+}
+
+// TestCollapseCredentialsKeepsUpWithLargeComboFiles: folding combo pairs into a
+// list has to stay linear, because a combo file of a few hundred thousand lines
+// is ordinary input.
+func TestCollapseCredentialsKeepsUpWithLargeComboFiles(t *testing.T) {
+	const pairs = 300_000
+	combos := make([]modules.Credential, pairs)
+	for i := range combos {
+		combos[i] = pair("user"+strconv.Itoa(i), "pass"+strconv.Itoa(i))
+	}
+
+	for _, module := range []modules.Module{{EnumOnly: true}, {PasswordOnly: true}} {
+		opts := &Options{UsernameList: []string{"root"}, PasswordList: []string{"toor"}, ComboList: combos}
+
+		done := make(chan struct{})
+		go func() {
+			collapseCredentials(opts, &module)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("collapsing %d combo pairs (enum: %v) was still running after 5s", pairs, module.EnumOnly)
+		}
+
+		kept := opts.UsernameList
+		if module.PasswordOnly {
+			kept = opts.PasswordList
+		}
+		if len(kept) != pairs+1 {
+			t.Errorf("kept %d values, want %d", len(kept), pairs+1)
 		}
 	}
 }

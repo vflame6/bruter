@@ -274,8 +274,10 @@ func missingCredentials(command string, module modules.Module, in credentialInpu
 			return fmt.Sprintf("%s enumerates accounts and needs --username or --defaults", command)
 		}
 	case module.PasswordOnly:
-		// Likewise for -u where the protocol has no user names.
-		if in.password == "" && in.combo == "" && !in.defaults && !in.vulns {
+		// Likewise for -u where the protocol has no user names. A username
+		// list still counts when a mutation flag turns it into passwords.
+		derived := in.mutation && in.username != ""
+		if in.password == "" && in.combo == "" && !in.defaults && !in.vulns && !derived {
 			return fmt.Sprintf("%s has no usernames and needs --password, --defaults or --vulns", command)
 		}
 	default:

@@ -30,6 +30,10 @@ func TestMissingCredentialsAsksOnlyForWhatTheModuleReads(t *testing.T) {
 		{"vnc with nothing", "vnc", credentialInputs{}, "has no usernames and needs --password"},
 		{"vnc with only a username", "vnc", credentialInputs{username: "root"}, "has no usernames and needs --password"},
 		{"vnc with defaults", "vnc", credentialInputs{defaults: true}, ""},
+		// Mutations turn usernames into passwords, so a username list plus a
+		// mutation flag is a password source for these modules too.
+		{"snmp with users as passwords", "snmp", credentialInputs{username: "words.txt", mutation: true}, ""},
+		{"vnc with a mutation and no users", "vnc", credentialInputs{password: "x", mutation: true}, "require --username"},
 
 		// An enumeration module reads only the account.
 		{"kerberos-enum with only users", "kerberos-enum", credentialInputs{username: "users.txt"}, ""},

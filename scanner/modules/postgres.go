@@ -2,8 +2,8 @@ package modules
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -16,33 +16,48 @@ func PostgresHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeou
 	// PostgreSQL starts TLS from inside its own protocol: the client asks in
 	// plaintext and the handshake follows the server's answer. The connection
 	// is therefore always dialled plain, and lib/pq upgrades it when sslmode
-	// says so. "require" encrypts without verifying the certificate, which is
-	// what every other module does.
+	// says so. "require" encrypts without verifying the certificate.
 	sslmode := "disable"
 	if target.Encryption {
 		sslmode = "require"
 	}
 
-	connStr := fmt.Sprintf(
-		"host=%s port=%d user=%s password=%s dbname=postgres sslmode=%s connect_timeout=%d",
-		pqQuote(target.IP.String()), target.Port, pqQuote(credential.Username), pqQuote(credential.Password),
-		sslmode, max(1, int(timeout.Seconds())),
-	)
+	// The fixed settings go through the connection string, so that they take
+	// precedence over PG* variables in the environment bruter runs in.
+	//
+	// passfile matters most: lib/pq fills in an empty password from the
+	// password file of whoever is running it, which would send the operator's
+	// own stored password to the target in place of the one under test.
+	// Pointing it at the null device leaves nothing to find.
+	address := target.IP.String()
+	cfg, err := pq.NewConfig(fmt.Sprintf(
+		"host=%s hostaddr=%s port=%d dbname=postgres sslmode=%s connect_timeout=%d passfile=%s",
+		address, address, target.Port, sslmode, max(1, int(timeout.Seconds())), os.DevNull,
+	))
+	if err != nil {
+		return false, err
+	}
+	// The credential is set on the parsed configuration rather than written
+	// into the string, where spaces and quotes would need escaping and an
+	// empty value would swallow the setting after it.
+	cfg.User = credential.Username
+	cfg.Password = credential.Password
 
-	connector, err := pq.NewConnector(connStr)
+	connector, err := pq.NewConnectorConfig(cfg)
 	if err != nil {
 		return false, err
 	}
 	connector.Dialer(dialer)
 
-	db := sql.OpenDB(connector)
-	defer func() { _ = db.Close() }()
-
-	pingCtx, cancel := context.WithTimeout(ctx, timeout)
+	// Connecting includes the logon, and connect_timeout covers all of it.
+	// Nothing is asked of the server afterwards: a query would wait on its
+	// reply for as long as the server cared to keep quiet.
+	connectCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	if err = db.PingContext(pingCtx); err != nil {
-		if strings.Contains(err.Error(), "pq: password authentication failed for user") {
+	conn, err := connector.Connect(connectCtx)
+	if err != nil {
+		if strings.Contains(err.Error(), "password authentication failed for user") {
 			// authentication error
 			return false, nil
 		}
@@ -51,12 +66,6 @@ func PostgresHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeou
 	}
 
 	// connected and authenticated
+	_ = conn.Close()
 	return true, nil
-}
-
-// pqQuote quotes a value for a lib/pq connection string. Unquoted, a value
-// ends at the first space, and an empty one swallows the setting that follows
-// it, so a password has to be quoted to be tested as written.
-func pqQuote(value string) string {
-	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(value) + "'"
 }

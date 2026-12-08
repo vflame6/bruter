@@ -14,6 +14,43 @@ import (
 	"github.com/vflame6/bruter/utils"
 )
 
+// credentialLists is a credential set: the username x password matrix and the
+// explicit pairs.
+type credentialLists struct {
+	users     []string
+	passwords []string
+	combos    []modules.Credential
+}
+
+// allModeCredentials is the loaded credential set in each shape a module can
+// need it in. The lists are shared by every target and must not be modified.
+type allModeCredentials struct {
+	plain        credentialLists
+	sshKeys      []string // -p read as key files, for sshkey
+	enumeration  credentialLists
+	passwordOnly credentialLists
+}
+
+// collapsedFor returns the credential set as a module of the given kind uses
+// it. opts is taken by value: the caller's lists are left alone.
+func collapsedFor(opts Options, kind modules.Module) credentialLists {
+	collapseCredentials(&opts, &kind)
+	return credentialLists{opts.UsernameList, opts.PasswordList, opts.ComboList}
+}
+
+func (c allModeCredentials) forModule(command string, module *modules.Module) credentialLists {
+	switch {
+	case module.EnumOnly:
+		return c.enumeration
+	case module.PasswordOnly:
+		return c.passwordOnly
+	case command == "sshkey":
+		return credentialLists{c.plain.users, c.sshKeys, c.plain.combos}
+	default:
+		return c.plain
+	}
+}
+
 // hostService pairs a resolved scanner target with its module name.
 type hostService struct {
 	command string
@@ -84,8 +121,21 @@ func (s *Scanner) runAllMode(ctx context.Context, source string, targets []parse
 	// Set target count for progress tracking
 	s.TargetCount = int64(len(targets))
 
-	// sshkey reads -p as key files, every other module as passwords.
-	passwords, sshKeys := s.Opts.PasswordList, s.sshKeyList()
+	// As in single-module mode, a delay between attempts only means something
+	// when one attempt runs at a time.
+	if s.Opts.Delay > 0 {
+		s.Opts.Threads = 1
+	}
+
+	// One -u and one -p serve every module in the scan, and each kind of module
+	// reads them differently. The shapes are worked out here, once, so that a
+	// large wordlist is not copied again for every target.
+	credentials := allModeCredentials{
+		plain:        credentialLists{s.Opts.UsernameList, s.Opts.PasswordList, s.Opts.ComboList},
+		sshKeys:      s.sshKeyList(),
+		enumeration:  collapsedFor(*s.Opts, modules.Module{EnumOnly: true}),
+		passwordOnly: collapsedFor(*s.Opts, modules.Module{PasswordOnly: true}),
+	}
 
 	// Print dashboard
 	if !logger.IsQuiet() {
@@ -111,7 +161,7 @@ func (s *Scanner) runAllMode(ctx context.Context, source string, targets []parse
 	logger.Debugf("scanning %d unique hosts", len(hostGroups))
 
 	// Process hosts in parallel
-	s.runHostGroups(ctx, hostGroups, passwords, sshKeys)
+	s.runHostGroups(ctx, hostGroups, credentials)
 
 	reporting.end(ctx)
 	return nil
@@ -119,7 +169,7 @@ func (s *Scanner) runAllMode(ctx context.Context, source string, targets []parse
 
 // runHostGroups processes host groups in parallel, bounded by -C (concurrent hosts).
 // Each host runs up to -N services concurrently via processHost.
-func (s *Scanner) runHostGroups(ctx context.Context, hostGroups [][]hostService, defaultPasswords, sshkeyPasswords []string) {
+func (s *Scanner) runHostGroups(ctx context.Context, hostGroups [][]hostService, credentials allModeCredentials) {
 	parallel := s.Opts.Parallel
 	if len(hostGroups) < parallel {
 		parallel = len(hostGroups)
@@ -149,7 +199,7 @@ func (s *Scanner) runHostGroups(ctx context.Context, hostGroups [][]hostService,
 				if s.Opts.GlobalStop && s.globalDone.Load() {
 					return
 				}
-				s.processHost(ctx, services, defaultPasswords, sshkeyPasswords)
+				s.processHost(ctx, services, credentials)
 			}
 		}()
 	}
@@ -158,7 +208,7 @@ func (s *Scanner) runHostGroups(ctx context.Context, hostGroups [][]hostService,
 }
 
 // processHost runs up to ConcurrentServices modules in parallel for a single host.
-func (s *Scanner) processHost(ctx context.Context, services []hostService, defaultPasswords, sshkeyPasswords []string) {
+func (s *Scanner) processHost(ctx context.Context, services []hostService, credentials allModeCredentials) {
 	sem := make(chan struct{}, s.Opts.ConcurrentServices)
 	var svcWg sync.WaitGroup
 
@@ -176,18 +226,12 @@ func (s *Scanner) processHost(ctx context.Context, services []hostService, defau
 			continue
 		}
 
-		// Select password list for this module
-		var passwords []string
-		if svc.command == "sshkey" {
-			passwords = sshkeyPasswords
-		} else {
-			passwords = defaultPasswords
-		}
+		lists := credentials.forModule(svc.command, &mod)
 
 		sem <- struct{}{}
 		svcWg.Add(1)
 
-		go func(command string, mod modules.Module, target *modules.Target, passwords []string) {
+		go func(command string, mod modules.Module, target *modules.Target) {
 			defer svcWg.Done()
 			defer func() { <-sem }()
 
@@ -197,8 +241,7 @@ func (s *Scanner) processHost(ctx context.Context, services []hostService, defau
 			svcScanner := *s
 			svcOpts := *s.Opts
 			svcOpts.Command = command
-			svcOpts.PasswordList = passwords
-			collapseCredentials(&svcOpts, &mod)
+			svcOpts.UsernameList, svcOpts.PasswordList, svcOpts.ComboList = lists.users, lists.passwords, lists.combos
 			svcScanner.Opts = &svcOpts
 
 			// Feed single target
@@ -211,7 +254,7 @@ func (s *Scanner) processHost(ctx context.Context, services []hostService, defau
 			wg.Add(1)
 			go svcScanner.ParallelHandler(ctx, &wg, &mod)
 			wg.Wait()
-		}(svc.command, mod, svc.target, passwords)
+		}(svc.command, mod, svc.target)
 	}
 
 	svcWg.Wait()

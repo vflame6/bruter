@@ -8,12 +8,13 @@ import (
 	"github.com/vflame6/bruter/utils"
 )
 
-// A redirect counts as access granted: applications commonly answer an
-// authenticated request for / by sending the browser on to a landing page.
+// The request is for /. Where that redirects within the site, as applications
+// often do towards a landing page, the redirect is followed with the
+// credential attached and the page it leads to is what gets judged.
 var httpBasicProbe = httpProbe{
 	method:   http.MethodGet,
 	path:     "/",
-	accepted: []int{http.StatusOK, http.StatusFound},
+	accepted: []int{http.StatusOK},
 }
 
 // HTTPBasicHandler is an implementation of ModuleHandler for HTTP Basic Authentication.

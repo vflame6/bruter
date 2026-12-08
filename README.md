@@ -325,8 +325,9 @@ tarball install, the scripts are in `completions/`.
 
 Contributions are welcome — new modules especially.
 [CONTRIBUTING.md](CONTRIBUTING.md) walks through adding a protocol module end
-to end: the handler contract, the registry entry, CLI wiring, teaching the scan
-importers about it, and the tests to update.
+to end: the handler contract, the registry entry (which is also what gives the
+module its command), teaching the scan importers about it, and the tests to
+update.
 
 ## License
 

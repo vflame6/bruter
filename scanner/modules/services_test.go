@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -16,6 +18,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
+	"google.golang.org/grpc"
 )
 
 // Tests for the modules that drive a client library. A scripted server on
@@ -36,6 +42,8 @@ type fakePostgres struct {
 	t              *testing.T
 	user, password string
 	certificate    tls.Certificate
+	// quietAfterLogon accepts the logon and then never answers anything else.
+	quietAfterLogon bool
 
 	mu         sync.Mutex
 	openings   []string // "plain", "ssl request", or what else arrived first
@@ -128,7 +136,12 @@ func (f *fakePostgres) serve(raw net.Conn) {
 	_, _ = conn.Write(pgMessage('R', []byte{0, 0, 0, 0})) // AuthenticationOk
 	_, _ = conn.Write(pgMessage('Z', []byte{'I'}))        // ReadyForQuery
 
-	// Answer the ping (an empty query) until the client says goodbye.
+	if f.quietAfterLogon {
+		_, _ = io.Copy(io.Discard, conn)
+		return
+	}
+
+	// Answer queries until the client says goodbye.
 	for {
 		if _, err := io.ReadFull(conn, kind); err != nil {
 			return
@@ -170,6 +183,7 @@ func TestPostgresHandlerNegotiatesTLSTheWayPostgresDoes(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			isolatePostgresClient(t)
 			server := &fakePostgres{t: t, user: "alice", password: tc.password, certificate: newFakeNLA(t).certificate}
 			target := startServer(t, server.serve)
 			target.Encryption = tc.encrypted
@@ -195,7 +209,66 @@ func TestPostgresHandlerNegotiatesTLSTheWayPostgresDoes(t *testing.T) {
 	}
 }
 
+// isolatePostgresClient points lib/pq's environment lookups at files that hold
+// a tell-tale password, the way an operator's own ~/.pgpass would.
+func isolatePostgresClient(t *testing.T) {
+	t.Helper()
+	passfile := filepath.Join(t.TempDir(), "pgpass")
+	if err := os.WriteFile(passfile, []byte("*:*:*:*:the-operators-own-password\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PGPASSFILE", passfile)
+}
+
+// TestPostgresHandlerNeverSendsTheOperatorsStoredPassword: lib/pq fills in an
+// empty password from the password file of whoever runs it. The credential
+// under test must reach the server as given, and nothing of the operator's.
+func TestPostgresHandlerNeverSendsTheOperatorsStoredPassword(t *testing.T) {
+	isolatePostgresClient(t)
+
+	server := &fakePostgres{t: t, user: "alice", password: ""}
+	target := startServer(t, server.serve)
+
+	if ok, err := attempt(t, PostgresHandler, target, "alice", ""); !ok || err != nil {
+		t.Errorf("handler returned (%v, %v) for the account's real, empty password, want (true, nil)", ok, err)
+	}
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	if server.lastSecret != "" {
+		t.Errorf("the server was sent %q; the empty password under test was replaced", server.lastSecret)
+	}
+}
+
+// TestPostgresHandlerDoesNotWaitOnAServerThatAcceptsAndGoesQuiet: the verdict is
+// in once the server accepts the logon; nothing after that may hold the attempt.
+func TestPostgresHandlerDoesNotWaitOnAServerThatAcceptsAndGoesQuiet(t *testing.T) {
+	isolatePostgresClient(t)
+
+	server := &fakePostgres{t: t, user: "alice", password: "Autumn2026!", quietAfterLogon: true}
+	target := startServer(t, server.serve)
+
+	type outcome struct {
+		ok  bool
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		ok, err := PostgresHandler(context.Background(), testDialer(t), time.Second, target, &Credential{Username: "alice", Password: "Autumn2026!"})
+		done <- outcome{ok, err}
+	}()
+
+	select {
+	case got := <-done:
+		if !got.ok || got.err != nil {
+			t.Errorf("handler returned (%v, %v), want (true, nil): the server accepted the logon", got.ok, got.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler is still waiting, long after its 1s timeout, on a server that accepted the logon")
+	}
+}
+
 func TestPostgresHandlerClosesItsConnection(t *testing.T) {
+	isolatePostgresClient(t)
 	var open atomic.Int32
 	server := &fakePostgres{t: t, user: "alice", password: "Autumn2026!"}
 	target := startServer(t, func(conn net.Conn) {
@@ -315,11 +388,42 @@ func TestRedisHandlerAuthenticatesAndClosesItsConnection(t *testing.T) {
 	}
 }
 
+// TestRedisHandlerUsesTLSWhenTheTargetIsEncrypted looks at how the connection
+// opens: with a TLS handshake record, or with a plaintext command.
+func TestRedisHandlerUsesTLSWhenTheTargetIsEncrypted(t *testing.T) {
+	for _, useTLS := range []bool{true, false} {
+		first := make(chan []byte, 4)
+		target := startServer(t, func(conn net.Conn) {
+			opening := make([]byte, 2)
+			n, _ := io.ReadFull(conn, opening)
+			first <- opening[:n]
+		})
+		target.Encryption = useTLS
+
+		_, _ = attempt(t, RedisHandler, target, "default", "x")
+
+		select {
+		case got := <-first:
+			isTLS := len(got) == 2 && got[0] == 0x16 && got[1] == 0x03
+			if isTLS != useTLS {
+				t.Errorf("encrypted target: %v, but the connection opened with % x (%q)", useTLS, got, got)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("the server saw no connection")
+		}
+	}
+}
+
 // --- LDAP ---
 
 // fakeLDAP answers every simple bind with the given result code (RFC 4511
 // 4.2.2): 0 is success, 49 is invalidCredentials.
 func fakeLDAP(resultCode byte) func(net.Conn) {
+	return fakeLDAPCounting(resultCode, new(atomic.Int32))
+}
+
+// fakeLDAPCounting also counts the bind requests it received.
+func fakeLDAPCounting(resultCode byte, binds *atomic.Int32) func(net.Conn) {
 	return func(conn net.Conn) {
 		for {
 			// LDAPMessage ::= SEQUENCE { messageID INTEGER, protocolOp ... }
@@ -345,6 +449,7 @@ func fakeLDAP(resultCode byte) func(net.Conn) {
 			if body[3] != 0x60 { // anything but a BindRequest, e.g. the unbind on close
 				return
 			}
+			binds.Add(1)
 			// BindResponse [APPLICATION 1] { resultCode, matchedDN "", diagnosticMessage "" }
 			_, _ = conn.Write([]byte{0x30, 0x0c, 0x02, 0x01, body[2], 0x61, 0x07, 0x0a, 0x01, resultCode, 0x04, 0x00, 0x04, 0x00})
 		}
@@ -357,6 +462,30 @@ func TestLDAPHandlerReadsTheBindResult(t *testing.T) {
 	}
 	if ok, err := attempt(t, LDAPHandler, startServer(t, fakeLDAP(49)), "cn=admin,dc=example,dc=org", "wrong"); ok || err != nil {
 		t.Errorf("invalid credentials: handler returned (%v, %v), want (false, nil)", ok, err)
+	}
+}
+
+// TestLDAPHandlerTreatsEmptyPasswordsTheWayLDAPDoes: with no DN and no password
+// a simple bind is the anonymous bind, a real question to put to a server. With
+// a DN and no password it is an "unauthenticated bind" (RFC 4513, 5.1.2), which
+// servers either refuse outright or accept as anonymous whatever the DN, so its
+// outcome says nothing about that account and it must not be reported as one.
+func TestLDAPHandlerTreatsEmptyPasswordsTheWayLDAPDoes(t *testing.T) {
+	var binds atomic.Int32
+	target := startServer(t, fakeLDAPCounting(0, &binds)) // accepts every bind
+
+	if ok, err := attempt(t, LDAPHandler, target, "", ""); !ok || err != nil {
+		t.Errorf("anonymous bind on a server that allows it: handler returned (%v, %v), want (true, nil)", ok, err)
+	}
+	if got := binds.Load(); got != 1 {
+		t.Errorf("anonymous bind: the server saw %d bind request(s), want 1", got)
+	}
+
+	if ok, err := attempt(t, LDAPHandler, target, "cn=admin,dc=example,dc=org", ""); ok || err != nil {
+		t.Errorf("DN with an empty password: handler returned (%v, %v), want (false, nil)", ok, err)
+	}
+	if got := binds.Load(); got != 1 {
+		t.Errorf("DN with an empty password: %d bind request(s) reached the server, want none beyond the first", got)
 	}
 }
 
@@ -417,6 +546,138 @@ func TestAMQPHandlerSpeaksAMQPDirectlyInsideTLS(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the server saw no connection")
+	}
+}
+
+// amqpMethod frames one AMQP 0-9-1 method on channel 0.
+func amqpMethod(class, method uint16, arguments []byte) []byte {
+	payload := binary.BigEndian.AppendUint16(nil, class)
+	payload = binary.BigEndian.AppendUint16(payload, method)
+	payload = append(payload, arguments...)
+
+	frame := []byte{1, 0, 0} // method frame, channel 0
+	frame = binary.BigEndian.AppendUint32(frame, uint32(len(payload)))
+	frame = append(frame, payload...)
+	return append(frame, 0xce)
+}
+
+func amqpLongString(s string) []byte {
+	return append(binary.BigEndian.AppendUint32(nil, uint32(len(s))), s...)
+}
+
+// readAMQPMethod returns the class and method of the next method frame.
+func readAMQPMethod(conn net.Conn) (class, method uint16, err error) {
+	for {
+		header := make([]byte, 7)
+		if _, err = io.ReadFull(conn, header); err != nil {
+			return 0, 0, err
+		}
+		body := make([]byte, binary.BigEndian.Uint32(header[3:])+1)
+		if _, err = io.ReadFull(conn, body); err != nil {
+			return 0, 0, err
+		}
+		if header[0] == 1 { // anything else is a heartbeat
+			return binary.BigEndian.Uint16(body), binary.BigEndian.Uint16(body[2:]), nil
+		}
+	}
+}
+
+// fakeAMQP plays a broker through the connection handshake (AMQP 0-9-1,
+// section 2.2.4): start, start-ok, tune, tune-ok, open, open-ok. behaviour
+// picks where it departs from a broker that accepts the logon.
+func fakeAMQP(t *testing.T, behaviour string) *Target {
+	t.Helper()
+	release := make(chan struct{})
+	target := startServer(t, func(conn net.Conn) {
+		_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+
+		header := make([]byte, 8)
+		if _, err := io.ReadFull(conn, header); err != nil {
+			return
+		}
+		start := []byte{0, 9, 0, 0, 0, 0} // version 0-9, empty server properties
+		start = append(start, amqpLongString("PLAIN AMQPLAIN")...)
+		start = append(start, amqpLongString("en_US")...)
+		_, _ = conn.Write(amqpMethod(10, 10, start))
+		if class, method, err := readAMQPMethod(conn); err != nil || class != 10 || method != 11 { // start-ok: the logon
+			return
+		}
+
+		switch behaviour {
+		case "refuses the logon":
+			// connection.close 403, as RabbitMQ answers a bad password.
+			text := "ACCESS_REFUSED - Login was refused using authentication mechanism PLAIN."
+			refusal := append(binary.BigEndian.AppendUint16(nil, 403), byte(len(text)))
+			refusal = append(append(refusal, text...), 0, 0, 0, 0)
+			_, _ = conn.Write(amqpMethod(10, 50, refusal))
+			_, _, _ = readAMQPMethod(conn)
+			return
+		case "goes quiet after the logon":
+			<-release
+			return
+		}
+
+		_, _ = conn.Write(amqpMethod(10, 30, []byte{0, 0, 0, 2, 0, 0, 0, 60})) // tune
+		if class, method, err := readAMQPMethod(conn); err != nil || class != 10 || method != 31 {
+			return
+		}
+		if class, method, err := readAMQPMethod(conn); err != nil || class != 10 || method != 40 { // open
+			return
+		}
+		_, _ = conn.Write(amqpMethod(10, 41, []byte{0})) // open-ok: logged on
+
+		if behaviour == "never answers close" {
+			_, _ = io.Copy(io.Discard, conn)
+			return
+		}
+		if class, method, err := readAMQPMethod(conn); err == nil && class == 10 && method == 50 {
+			_, _ = conn.Write(amqpMethod(10, 51, nil)) // close-ok
+		}
+	})
+	// After the server, so that it runs first: the server's cleanup waits for
+	// its handlers.
+	t.Cleanup(func() { close(release) })
+	return target
+}
+
+func TestAMQPHandlerReadsTheBrokersVerdict(t *testing.T) {
+	cases := []struct {
+		behaviour string
+		want      bool
+		wantErr   bool
+	}{
+		{"accepts", true, false},
+		{"refuses the logon", false, false},
+		// A broker that says nothing has not judged the password.
+		{"goes quiet after the logon", false, true},
+		// The logon is settled at open-ok; a broker that then ignores the
+		// client's goodbye must not hold up the result.
+		{"never answers close", true, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.behaviour, func(t *testing.T) {
+			target := fakeAMQP(t, tc.behaviour)
+
+			type outcome struct {
+				ok  bool
+				err error
+			}
+			done := make(chan outcome, 1)
+			go func() {
+				ok, err := AMQPHandler(context.Background(), testDialer(t), 500*time.Millisecond, target, &Credential{Username: "guest", Password: "guest"})
+				done <- outcome{ok, err}
+			}()
+
+			select {
+			case got := <-done:
+				if got.ok != tc.want || (got.err != nil) != tc.wantErr {
+					t.Errorf("handler returned (%v, %v), want (%v, error: %v)", got.ok, got.err, tc.want, tc.wantErr)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("handler is still waiting, long after its 500ms timeout")
+			}
+		})
 	}
 }
 
@@ -497,5 +758,73 @@ func TestEtcdHandlerReportsAnUnreachableServerAsAnError(t *testing.T) {
 	ok, err := EtcdHandler(context.Background(), testDialer(t), 500*time.Millisecond, target, &Credential{Username: "root", Password: "x"})
 	if ok || err == nil {
 		t.Errorf("handler returned (%v, %v) for a port nothing listens on, want an error", ok, err)
+	}
+}
+
+// fakeEtcdAuth is etcd's Auth service reduced to Authenticate. answer, when
+// set, is returned for every request; otherwise root/Autumn2026! is the one
+// valid logon.
+type fakeEtcdAuth struct {
+	pb.UnimplementedAuthServer
+	answer error
+}
+
+func (s *fakeEtcdAuth) Authenticate(_ context.Context, r *pb.AuthenticateRequest) (*pb.AuthenticateResponse, error) {
+	if s.answer != nil {
+		return nil, s.answer
+	}
+	if r.Name == "root" && r.Password == "Autumn2026!" {
+		return &pb.AuthenticateResponse{Header: &pb.ResponseHeader{}, Token: "token"}, nil
+	}
+	return nil, rpctypes.ErrGRPCAuthFailed
+}
+
+func startFakeEtcd(t *testing.T, auth *fakeEtcdAuth) *Target {
+	t.Helper()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer()
+	pb.RegisterAuthServer(server, auth)
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+
+	addr := listener.Addr().(*net.TCPAddr)
+	return &Target{IP: addr.IP, Port: addr.Port, OriginalTarget: addr.String()}
+}
+
+// TestEtcdHandlerSeparatesARefusalFromATroubledServer: only "authentication
+// failed" is a verdict on the password. A member that is overloaded or has
+// lost its leader also answers with an error, and counting that as a wrong
+// password would quietly use up the wordlist.
+func TestEtcdHandlerSeparatesARefusalFromATroubledServer(t *testing.T) {
+	cases := []struct {
+		name     string
+		answer   error
+		password string
+		want     bool
+		wantErr  bool
+	}{
+		{"valid password", nil, "Autumn2026!", true, false},
+		{"wrong password", nil, "Winter2026!", false, false},
+		// No logins exist, so none is valid; the no-auth check reports the
+		// open server, and it only runs for a target that counts as reachable.
+		{"authentication not enabled", rpctypes.ErrGRPCAuthNotEnabled, "x", false, false},
+		{"request timed out inside the cluster", rpctypes.ErrGRPCTimeout, "x", false, true},
+		{"server stopping", rpctypes.ErrGRPCStopped, "x", false, true},
+		{"no leader", rpctypes.ErrGRPCNoLeader, "x", false, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			target := startFakeEtcd(t, &fakeEtcdAuth{answer: tc.answer})
+
+			ok, err := attempt(t, EtcdHandler, target, "root", tc.password)
+			if ok != tc.want || (err != nil) != tc.wantErr {
+				t.Errorf("handler returned (%v, %v), want (%v, error: %v)", ok, err, tc.want, tc.wantErr)
+			}
+		})
 	}
 }
