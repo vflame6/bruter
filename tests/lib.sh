@@ -44,6 +44,7 @@ _script="$(basename "$0" .sh)"
 _containers=() # Docker names of the containers this script started
 _temp_dirs=()  # directories made by temp_dir
 _results=""    # file holding the result lines of the last run_bruter
+_console=""    # file holding what the last run_bruter printed
 _runs=0
 _assertions=0
 _bruter_pid=""
@@ -219,12 +220,14 @@ run_bruter() {
 	[[ -n "${_results_dir:-}" ]] || temp_dir _results_dir
 	_runs=$((_runs + 1))
 	_results="$_results_dir/run-$_runs.txt"
+	_console="$_results_dir/run-$_runs.log"
 
+	# What bruter prints is kept for expect_said, and shown once it is done.
 	echo "+ bruter $* -D" >&2
 	if [[ -n "${BRUTER_BIN:-}" ]]; then
-		"$BRUTER_BIN" "$@" -D -o "$_results" &
+		"$BRUTER_BIN" "$@" -D -o "$_results" >"$_console" 2>&1 &
 	else
-		(cd "$ROOT_DIR" && exec go run . "$@" -D -o "$_results") &
+		(cd "$ROOT_DIR" && exec go run . "$@" -D -o "$_results") >"$_console" 2>&1 &
 	fi
 	_bruter_pid=$!
 
@@ -241,6 +244,7 @@ run_bruter() {
 	_kill_tree TERM "$_watchdog_pid"
 	wait "$_watchdog_pid" 2>/dev/null || true
 	_watchdog_pid=""
+	cat "$_console"
 
 	[[ ! -e "$_results.timed-out" ]] || fail "bruter was still running after ${RUN_TIMEOUT}s and was stopped"
 	((status == 0)) || fail "bruter exited with status $status"
@@ -263,6 +267,7 @@ run_bruter_inside() {
 	[[ -n "${_results_dir:-}" ]] || temp_dir _results_dir
 	_runs=$((_runs + 1))
 	_results="$_results_dir/run-$_runs.txt"
+	_console="$_results_dir/run-$_runs.log"
 
 	if [[ ! -x "$_results_dir/bruter-linux" ]]; then
 		arch="$(docker exec "$container" uname -m)"
@@ -285,7 +290,8 @@ run_bruter_inside() {
 	done
 
 	echo "+ [inside $name] bruter ${args[*]} -D" >&2
-	docker exec "$container" timeout "$RUN_TIMEOUT" bruter "${args[@]}" -D -o "/tmp/bruter-run-$_runs.txt" || status=$?
+	docker exec "$container" timeout "$RUN_TIMEOUT" bruter "${args[@]}" -D -o "/tmp/bruter-run-$_runs.txt" >"$_console" 2>&1 || status=$?
+	cat "$_console"
 	((status == 0)) || fail "bruter exited with status $status inside $name"
 	docker cp "$container:/tmp/bruter-run-$_runs.txt" "$_results" >/dev/null
 }
@@ -308,7 +314,9 @@ _loopback_only() {
 # The assertions read the file bruter writes with -o: one line per result, as
 # "[module] IP:PORT [username] [password]", or with the name of the check in
 # place of the module for a --vulns finding. expect_only is the one to reach
-# for; the other two are for a run whose whole result cannot be pinned down.
+# for; expect_hit and expect_no_hit are for a run whose whole result cannot be
+# pinned down. expect_said and expect_not_said read what bruter printed, and
+# expect_same compares anything else a script has looked up.
 
 # expect_only [LINE...] holds when the results of the last run are exactly the
 # given lines, in any order; a line bruter printed twice counts once. Without
@@ -341,6 +349,34 @@ expect_no_hit() {
 		! grep -Fq -- "$text" "$_results" || _mismatch "expected no result with:" "$text"
 		_held "bruter reported nothing with: $text"
 	done
+}
+
+# expect_said TEXT... holds when bruter printed every TEXT during the last
+# run: a notice to the operator, which is no result line.
+expect_said() {
+	local text
+	_need_run
+	for text in "$@"; do
+		grep -Fq -- "$text" "$_console" || fail "bruter did not say: $text"
+		_held "bruter said: $text"
+	done
+}
+
+# expect_not_said TEXT... holds when bruter printed no TEXT during the last run.
+expect_not_said() {
+	local text
+	_need_run
+	for text in "$@"; do
+		! grep -Fq -- "$text" "$_console" || fail "bruter said: $text"
+		_held "bruter did not say: $text"
+	done
+}
+
+# expect_same WHAT ACTUAL EXPECTED holds when the two are equal. It is for
+# what a script reads from the service's side of a run, such as its log.
+expect_same() {
+	[[ "$2" == "$3" ]] || fail "$1: got '$2', expected '$3'"
+	_held "$1: $3"
 }
 
 _need_run() {
