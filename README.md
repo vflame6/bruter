@@ -292,36 +292,7 @@ npx skills add github.com/vflame6/bruter
 
 ## Installation
 
-### Debian, Ubuntu, Kali
-
-```shell
-VER=$(curl -fsSL https://api.github.com/repos/vflame6/bruter/releases/latest | sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p')
-curl -fsSLO "https://github.com/vflame6/bruter/releases/download/v${VER}/bruter_${VER}_linux_amd64.deb"
-sudo dpkg -i "bruter_${VER}_linux_amd64.deb"
-```
-
-### Fedora, RHEL, openSUSE
-
-```shell
-VER=$(curl -fsSL https://api.github.com/repos/vflame6/bruter/releases/latest | sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p')
-sudo rpm -i "https://github.com/vflame6/bruter/releases/download/v${VER}/bruter_${VER}_linux_amd64.rpm"
-```
-
-### macOS
-
-```shell
-brew tap vflame6/bruter https://github.com/vflame6/bruter
-brew trust vflame6/bruter
-brew install bruter
-```
-
-### Arch and Alpine
-
-`.pkg.tar.zst` and `.apk` packages are attached to every
-[release](https://github.com/vflame6/bruter/releases), alongside static
-binaries for Linux and Windows (amd64, arm64, 386) and macOS (amd64, arm64).
-
-### From source
+**From source**
 
 Requires **Go 1.26+** (the floor comes from `golang.org/x/crypto` and gRPC).
 
@@ -335,15 +306,43 @@ cd bruter
 go build -o bruter .
 ```
 
-### Docker
+**Docker**
 
 ```shell
 docker build -t bruter .
 docker run --rm bruter ssh -t 10.0.0.1 -u admin -p passwords.txt
 ```
 
-Packages install shell completions for bash and zsh automatically. For a
-tarball install, the scripts are in `completions/`.
+**Debian, Ubuntu, Kali**
+
+```shell
+VER=$(curl -fsSL https://api.github.com/repos/vflame6/bruter/releases/latest | sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p')
+curl -fsSLO "https://github.com/vflame6/bruter/releases/download/v${VER}/bruter_${VER}_linux_amd64.deb"
+sudo dpkg -i "bruter_${VER}_linux_amd64.deb"
+```
+
+**Fedora, RHEL, openSUSE**
+
+```shell
+VER=$(curl -fsSL https://api.github.com/repos/vflame6/bruter/releases/latest | sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p')
+sudo rpm -i "https://github.com/vflame6/bruter/releases/download/v${VER}/bruter_${VER}_linux_amd64.rpm"
+```
+
+**macOS**
+
+```shell
+brew tap vflame6/bruter https://github.com/vflame6/bruter
+brew trust vflame6/bruter
+brew install bruter
+```
+
+**Arch and Alpine**
+
+`.pkg.tar.zst` and `.apk` packages are attached to every
+[release](https://github.com/vflame6/bruter/releases), alongside static
+binaries for Linux and Windows (amd64, arm64, 386) and macOS (amd64, arm64).
+
+Packages install shell completions for bash and zsh automatically. For a tarball install, the scripts are in `completions/`.
 
 ## Contributing
 
