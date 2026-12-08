@@ -3,7 +3,6 @@ package modules
 import (
 	"bufio"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -59,7 +58,7 @@ const (
 	ircPasswordNone     = "none"
 )
 
-var errIRCNoPassword = errors.New("irc: the server asks for no password, so there is none to find; --vulns reports a server like this")
+var errIRCNoPassword = fmt.Errorf("irc: the server asks for no password, so there is none to find (%w)", ErrNothingToTest)
 
 // IRCNoPasswordHandler checks if an IRC server allows connections without a server password.
 func IRCNoPasswordHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {

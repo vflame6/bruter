@@ -31,7 +31,11 @@ func SOCKS5Handler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout 
 
 	switch resp[1] {
 	case 0xFF:
-		return false, nil // no acceptable method
+		// No acceptable method: the proxy takes no user name and password
+		// from anybody. It is open, or wants a logon of another kind.
+		err = fmt.Errorf("socks5: the proxy does not take a user name and password, so there is none to find (%w)", ErrNothingToTest)
+		warnOnce("socks5-method/"+target.Addr(), "%v (%s)", err, target.Addr())
+		return false, err
 	case 0x02:
 		// continue to sub-negotiation
 	default:
@@ -71,11 +75,7 @@ func SOCKS5NoAuthHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, ti
 	defer func() { _ = conn.Close() }()
 
 	// Server accepted no-authentication method
-	if resp[0] == 0x05 && resp[1] == 0x00 {
-		return true, nil
-	}
-
-	return false, nil
+	return resp[1] == 0x00, nil
 }
 
 // socks5Offer connects to a SOCKS5 server and proposes one authentication
@@ -93,6 +93,11 @@ func socks5Offer(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout ti
 
 	if _, err = conn.Write([]byte{0x05, 0x01, method}); err == nil {
 		_, err = io.ReadFull(conn, resp[:])
+	}
+	if err == nil && resp[0] != 0x05 {
+		// Whatever answered does not speak SOCKS5, and has said nothing
+		// about methods.
+		err = fmt.Errorf("socks5: not a SOCKS5 reply: % x", resp)
 	}
 	if err != nil {
 		_ = conn.Close()

@@ -126,7 +126,7 @@ func (w *rtspPathWalk) close() {
 
 // errRTSPOpen is what a credential attempt comes to on a server whose streams
 // need no credential.
-var errRTSPOpen = errors.New("rtsp: every stream path that answers is served without a credential, so there is none to find; --vulns reports a server like this")
+var errRTSPOpen = fmt.Errorf("rtsp: every stream path that answers is served without a credential, so there is none to find (%w)", ErrNothingToTest)
 
 // discoverRTSPPath probes the target for a stream path to try credentials on:
 // the first one that answers 401 to a client without any. A path that
@@ -211,7 +211,11 @@ func RTSPHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout ti
 		if challenge.realm == "" || challenge.nonce == "" {
 			return false, nil // Can't answer the challenge — treat as auth failure
 		}
-		authHeader := challenge.authorization(credential.Username, credential.Password, "DESCRIBE", conn.url(path))
+		authHeader, err := challenge.authorization(credential.Username, credential.Password, "DESCRIBE", conn.url(path))
+		if err != nil {
+			warnOnce("rtsp-digest/"+target.Addr(), "rtsp %s: %v", target.Addr(), err)
+			return false, err
+		}
 		code2, _, err := conn.describe(path, authHeader)
 		if err != nil {
 			return false, err

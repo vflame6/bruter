@@ -2,13 +2,28 @@ package modules
 
 import (
 	"context"
-	"strings"
+	"errors"
 	"time"
 
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
 	neo4jconfig "github.com/neo4j/neo4j-go-driver/v5/neo4j/config"
 	"github.com/vflame6/bruter/utils"
 )
+
+// Status codes a Neo4j server answers a logon with.
+const (
+	neo4jUnauthorized = "Neo.ClientError.Security.Unauthorized"
+	neo4jRateLimited  = "Neo.ClientError.Security.AuthenticationRateLimit"
+)
+
+// After three wrong passwords in a row a Neo4j server answers every logon for
+// the account alike, the right password included, until neo4jLockTime is
+// over: five seconds unless dbms.security.auth_lock_time says otherwise, and
+// a little more here. An attempt that gets that answer waits and asks again,
+// neo4jLockTries times in all.
+var neo4jLockTime = 5500 * time.Millisecond
+
+const neo4jLockTries = 4
 
 // Neo4jHandler is an implementation of ModuleHandler for Neo4j Bolt protocol.
 // Uses the official neo4j-go-driver to authenticate (port 7687).
@@ -18,32 +33,44 @@ import (
 func Neo4jHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
 	auth := neo4j.BasicAuth(credential.Username, credential.Password, "")
 
-	return neo4jVerify(ctx, dialer, timeout, target, auth, neo4jRefused)
-}
+	for try := 1; ; try++ {
+		valid, err := neo4jVerify(ctx, dialer, timeout, target, auth)
+		if neo4jCode(err) != neo4jRateLimited || try == neo4jLockTries {
+			return valid, err
+		}
 
-// neo4jRefused reports whether the driver's error reads like the server
-// turning a credential down.
-func neo4jRefused(err error) bool {
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "unauthorized") || strings.Contains(msg, "authentication") ||
-		strings.Contains(msg, "credentials") || strings.Contains(msg, "invalid")
+		// Not a verdict on this password: the account is locked for the
+		// wrong ones before it. Read as a refusal it would be one for the
+		// right password too.
+		warnOnce("neo4j-lock/"+target.Addr(), "neo4j %s: the server locks an account for some seconds after three wrong passwords in a row; attempts wait for it to pass, which makes this slow", target.Addr())
+		select {
+		case <-time.After(neo4jLockTime):
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+	}
 }
 
 // Neo4jNoAuthHandler checks if Neo4j has authentication disabled.
 func Neo4jNoAuthHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
-	// Whatever keeps the logon from going through counts as the server
-	// asking for authentication.
-	anyFailure := func(error) bool { return true }
+	return neo4jVerify(ctx, dialer, timeout, target, neo4j.NoAuth())
+}
 
-	return neo4jVerify(ctx, dialer, timeout, target, neo4j.NoAuth(), anyFailure)
+// neo4jCode returns the status code of a server's answer, and "" for an
+// error that is not one.
+func neo4jCode(err error) string {
+	var answer *neo4j.Neo4jError
+	if errors.As(err, &answer) {
+		return answer.Code
+	}
+	return ""
 }
 
 // neo4jVerify connects to the target with the given token and has the server
-// verify it. A failure for which refused holds is taken for the server's
-// answer, that it will not have the token, and is not returned as an error. A
-// driver that cannot be set up for the target is an error in any case: the
-// server was not asked.
-func neo4jVerify(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, auth neo4j.AuthToken, refused func(error) bool) (bool, error) {
+// verify it. A server that answers "unauthorized" has turned the token down,
+// and that is no error; any other failure is returned as it is, the server's
+// own included.
+func neo4jVerify(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, auth neo4j.AuthToken) (bool, error) {
 	if err := needsDirectDialing("neo4j", dialer); err != nil {
 		return false, err
 	}
@@ -78,7 +105,7 @@ func neo4jVerify(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout ti
 	switch {
 	case err == nil:
 		return true, nil
-	case refused(err):
+	case neo4jCode(err) == neo4jUnauthorized:
 		return false, nil
 	default:
 		return false, err

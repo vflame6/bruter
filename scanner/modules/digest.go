@@ -1,8 +1,10 @@
 package modules
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"math/rand"
+	"slices"
 	"strings"
 
 	"github.com/vflame6/bruter/utils"
@@ -12,36 +14,105 @@ import (
 // answer to it. It serves RTSP and SIP alike; each finds the parameters in
 // its own way.
 type digestChallenge struct {
-	realm  string
-	nonce  string
-	qop    string // what the server offers; empty asks for the RFC 2069 form
-	opaque string
+	realm     string
+	nonce     string
+	qop       string // what the server offers; empty asks for the RFC 2069 form
+	opaque    string
+	algorithm string // as the server wrote it; empty stands for MD5
+}
+
+// hash returns the hash function of the challenge's algorithm, and whether
+// it is the "-sess" variant, in which the key is bound to the two nonces. It
+// fails for an algorithm the module does not have.
+func (c digestChallenge) hash() (hash func(string) string, session bool, err error) {
+	name, session := strings.CutSuffix(strings.ToUpper(c.algorithm), "-SESS")
+	switch name {
+	case "", "MD5":
+		return utils.MD5Hex, session, nil
+	case "SHA-256":
+		return func(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }, session, nil
+	}
+	return nil, false, fmt.Errorf("digest: the server asks for the %s algorithm, which this module does not have (%w)", c.algorithm, ErrNothingToTest)
+}
+
+// answerable reports whether the module can answer the challenge at all.
+func (c digestChallenge) answerable() bool {
+	_, _, err := c.hash()
+	return err == nil && c.nonce != ""
+}
+
+// protection picks the quality of protection to answer with from those the
+// server offers: "auth" where it is among them, "auth-int" where that is all
+// there is, and "" for a challenge without the parameter.
+func (c digestChallenge) protection() string {
+	offered := strings.FieldsFunc(c.qop, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' })
+	switch {
+	case slices.Contains(offered, "auth"):
+		return "auth"
+	case slices.Contains(offered, "auth-int"):
+		return "auth-int"
+	}
+	return ""
 }
 
 // authorization returns the Authorization header value that answers the
-// challenge for one request (RFC 2617, 3.2.2). When the challenge offers
-// qop the answer is the qop=auth form, with a nonce count and a fresh client
-// nonce; otherwise it is the older form without them.
-func (c digestChallenge) authorization(username, password, method, uri string) string {
-	ha1 := utils.MD5Hex(username + ":" + c.realm + ":" + password)
-	ha2 := utils.MD5Hex(method + ":" + uri)
+// challenge for one request without a body (RFC 2617, 3.2.2, and RFC 7616
+// for SHA-256). When the challenge offers qop the answer carries a nonce
+// count and a fresh client nonce; otherwise it is the older form without
+// them. It fails for a challenge whose algorithm the module does not have.
+func (c digestChallenge) authorization(username, password, method, uri string) (string, error) {
+	hash, session, err := c.hash()
+	if err != nil {
+		return "", err
+	}
+	const nc = "00000001"
+	cnonce := fmt.Sprintf("%08x", rand.Uint32())
 
-	var response, qop string
-	if strings.Contains(c.qop, "auth") {
-		const nc = "00000001"
-		cnonce := fmt.Sprintf("%08x", rand.Uint32())
-		response = utils.MD5Hex(ha1 + ":" + c.nonce + ":" + nc + ":" + cnonce + ":auth:" + ha2)
-		qop = fmt.Sprintf(`, qop=auth, nc=%s, cnonce="%s"`, nc, cnonce)
-	} else {
-		response = utils.MD5Hex(ha1 + ":" + c.nonce + ":" + ha2)
+	ha1 := hash(username + ":" + c.realm + ":" + password)
+	if session {
+		ha1 = hash(ha1 + ":" + c.nonce + ":" + cnonce)
+	}
+
+	qop := c.protection()
+	ha2 := hash(method + ":" + uri)
+	if qop == "auth-int" {
+		// With the hash of the body, which these requests do not have.
+		ha2 = hash(method + ":" + uri + ":" + hash(""))
+	}
+
+	var response, extra string
+	switch {
+	case qop != "":
+		response = hash(ha1 + ":" + c.nonce + ":" + nc + ":" + cnonce + ":" + qop + ":" + ha2)
+		extra = fmt.Sprintf(`, qop=%s, nc=%s, cnonce="%s"`, qop, nc, cnonce)
+	default:
+		response = hash(ha1 + ":" + c.nonce + ":" + ha2)
+		if session {
+			extra = fmt.Sprintf(`, cnonce="%s"`, cnonce)
+		}
 	}
 
 	header := fmt.Sprintf(`Digest username="%s", realm="%s", nonce="%s", uri="%s", response="%s"`,
-		username, c.realm, c.nonce, uri, response) + qop
+		username, c.realm, c.nonce, uri, response) + extra
+	if c.algorithm != "" {
+		// A server that names the algorithm has it named back to it.
+		header += ", algorithm=" + c.algorithm
+	}
 	if c.opaque != "" {
 		header += fmt.Sprintf(`, opaque="%s"`, c.opaque)
 	}
-	return header
+	return header, nil
+}
+
+// preferDigestChallenge decides between two challenges of one response, the
+// one kept so far and the next: a server may send one for each algorithm it
+// takes, the one it would rather have first (RFC 7616, 3.7). The first that
+// can be answered is kept.
+func preferDigestChallenge(kept, next digestChallenge) digestChallenge {
+	if kept.answerable() {
+		return kept
+	}
+	return next
 }
 
 // parseDigestChallenge reads the parameters of a Digest challenge from the
@@ -90,6 +161,8 @@ func parseDigestChallenge(header string) digestChallenge {
 			challenge.qop = value
 		case "opaque":
 			challenge.opaque = value
+		case "algorithm":
+			challenge.algorithm = value
 		}
 	}
 }

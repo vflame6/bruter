@@ -2,11 +2,14 @@ package modules
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -269,12 +272,22 @@ func TestVaultHandlerPostsThePasswordAndReadsTheBody(t *testing.T) {
 		{"token issued", 200, `{"auth":{"client_token":"hvs.x"}}`, true, false},
 		{"valid login that may not mint a root token", 400, `{"errors":["auth methods cannot create root tokens"]}`, true, false},
 		{"wrong password", 400, `{"errors":["invalid username or password"]}`, false, false},
-		{"permission denied", 403, `{"errors":["permission denied"]}`, false, false},
+		// An empty password is turned down before anything is looked up.
+		{"no password", 400, `{"errors":["missing password"]}`, false, false},
+		// Neither says anything about the password.
+		{"sealed", 503, `{"errors":["Vault is sealed"]}`, false, true},
+		{"too many requests", 429, `{"errors":["rate limit quota exceeded"]}`, false, true},
 		{"not a vault server", 200, `<html>welcome</html>`, false, true},
+		{"no such page on another server", 404, `<html>not found</html>`, false, true},
+		// Vault says of a path that nothing is mounted there only to a
+		// request with a token, such as one that came through a proxy that
+		// adds its own. There is no logon to test then.
+		{"no userpass method, said to a token's holder", 404, `{"errors":["no handler for route \"auth/userpass/login/alice\". route entry not found."]}`, false, true},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			warned.Clear()
 			stub := newHTTPStub(t, false, tc.status, tc.body)
 			target := stub.target(t, "vault.example:"+stub.port(), false)
 
@@ -282,6 +295,9 @@ func TestVaultHandlerPostsThePasswordAndReadsTheBody(t *testing.T) {
 				&Credential{Username: "alice", Password: "s3cret"})
 			if ok != tc.want || (err != nil) != tc.wantErr {
 				t.Errorf("handler returned (%v, %v), want (%v, error: %v)", ok, err, tc.want, tc.wantErr)
+			}
+			if nothing := strings.Contains(tc.body, "no handler for route"); errors.Is(err, ErrNothingToTest) != nothing {
+				t.Errorf("the error says that there is nothing to test: %v, want %v (%v)", !nothing, nothing, err)
 			}
 
 			want := seen{
@@ -295,16 +311,149 @@ func TestVaultHandlerPostsThePasswordAndReadsTheBody(t *testing.T) {
 	}
 }
 
-func TestVaultNoAuthHandlerReadsTheHealthEndpoint(t *testing.T) {
+// fakeVault answers logons to the userpass method the way Vault does: a
+// wrong password and a user it does not have with one refusal, a user it has
+// locked out, and a method that is not enabled, with another.
+type fakeVault struct {
+	enabled   bool              // the userpass method is
+	passwords map[string]string // of the users there are
+	locked    map[string]bool
+
+	mu       sync.Mutex
+	requests []string // the users logons were asked for, in order
+}
+
+func (f *fakeVault) start(t *testing.T) *Target {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, isLogin := strings.CutPrefix(r.URL.Path, "/v1/auth/userpass/login/")
+		var sent struct{ Password string }
+		_ = json.NewDecoder(r.Body).Decode(&sent)
+
+		f.mu.Lock()
+		f.requests = append(f.requests, user)
+		f.mu.Unlock()
+
+		switch password, known := f.passwords[user]; {
+		case !isLogin || !f.enabled || f.locked[user]:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"errors":["permission denied"]}`)
+		case known && password == sent.Password:
+			_, _ = io.WriteString(w, `{"auth":{"client_token":"hvs.x"}}`)
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"errors":["invalid username or password"]}`)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	address := server.Listener.Addr().(*net.TCPAddr)
+	return &Target{IP: address.IP, Port: address.Port, OriginalTarget: address.String()}
+}
+
+// asked returns the users logons were asked for since the last call, with
+// any name the module made up shown as "<made up>".
+func (f *fakeVault) asked() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	users := f.requests
+	f.requests = nil
+	for i, user := range users {
+		if _, known := f.passwords[user]; !known && len(user) == 12 {
+			users[i] = "<made up>"
+		}
+	}
+	return users
+}
+
+// TestVaultHandlerTellsALockedUserFromAWrongPassword: Vault locks a user for
+// a time after a number of wrong passwords, and answers every logon for it
+// with "permission denied" while that lasts, the right password included.
+// That is no refusal of the password. It is also what a server without the
+// userpass method says, which a logon for a user nobody has tells apart:
+// Vault has no lock for one it does not have.
+func TestVaultHandlerTellsALockedUserFromAWrongPassword(t *testing.T) {
+	logon := func(t *testing.T, target *Target, user, password string) outcome {
+		t.Helper()
+		return outcomeOf(VaultHandler(context.Background(), testDialer(t), 2*time.Second, target, &Credential{Username: user, Password: password}))
+	}
+	check := func(t *testing.T, what string, got, want outcome, asked, wantAsked []string) {
+		t.Helper()
+		if got != want {
+			t.Errorf("%s: read as %v, want %v", what, got, want)
+		}
+		if !slices.Equal(asked, wantAsked) {
+			t.Errorf("%s: logons were asked for %q, want %q", what, asked, wantAsked)
+		}
+	}
+
+	t.Run("a locked user", func(t *testing.T) {
+		warned.Clear()
+		log := captureLog(t)
+		vault := &fakeVault{enabled: true, passwords: map[string]string{"alice": "secret", "bob": "hunter2"}, locked: map[string]bool{"alice": true}}
+		target := vault.start(t)
+
+		// The right password, as it happens. The user that was made up is
+		// what shows that the method is there.
+		check(t, "alice's password", logon(t, target, "alice", "secret"), notTested, vault.asked(), []string{"alice", "<made up>"})
+		// Nothing more is asked about a user that is known to be locked.
+		check(t, "alice's next password", logon(t, target, "alice", "another"), notTested, vault.asked(), nil)
+		check(t, "bob's wrong password", logon(t, target, "bob", "wrong"), refused, vault.asked(), []string{"bob"})
+		check(t, "bob's password", logon(t, target, "bob", "hunter2"), accepted, vault.asked(), []string{"bob"})
+
+		if got := strings.Count(log.String(), "user alice is locked out"); got != 1 {
+			t.Errorf("the console says so %d time(s), want once: %q", got, log)
+		}
+	})
+
+	t.Run("a user locked on a server that has answered logons before", func(t *testing.T) {
+		warned.Clear()
+		vault := &fakeVault{enabled: true, passwords: map[string]string{"alice": "secret"}, locked: map[string]bool{}}
+		target := vault.start(t)
+
+		check(t, "a wrong password", logon(t, target, "alice", "wrong"), refused, vault.asked(), []string{"alice"})
+		vault.locked["alice"] = true
+		// The method is known to be there: no user has to be made up.
+		check(t, "the right one, after the lock", logon(t, target, "alice", "secret"), notTested, vault.asked(), []string{"alice"})
+	})
+
+	t.Run("a server without the userpass method", func(t *testing.T) {
+		warned.Clear()
+		log := captureLog(t)
+		vault := &fakeVault{passwords: map[string]string{}}
+		target := vault.start(t)
+
+		for range 2 {
+			ok, err := VaultHandler(context.Background(), testDialer(t), 2*time.Second, target, &Credential{Username: "alice", Password: "secret"})
+			if ok || !errors.Is(err, ErrNothingToTest) {
+				t.Errorf("handler returned (%v, %v), want an error that says there is nothing to test", ok, err)
+			}
+		}
+		if got := strings.Count(log.String(), "the userpass method is not enabled"); got != 1 {
+			t.Errorf("the console says so %d time(s), want once: %q", got, log)
+		}
+	})
+}
+
+// TestVaultNoAuthHandlerAsksForWhatNeedsAToken: the check reports a server
+// that answers a request without a token as if it had one, as a Vault proxy
+// does that is set to add its own. The health endpoint says nothing of that:
+// every Vault answers it for anybody.
+func TestVaultNoAuthHandlerAsksForWhatNeedsAToken(t *testing.T) {
 	cases := []struct {
-		name   string
-		status int
-		body   string
-		want   bool
+		name    string
+		status  int
+		body    string
+		want    bool
+		wantErr bool
 	}{
-		{"health answers", 200, `{"initialized":true,"sealed":false}`, true},
-		{"some other service", 200, `<html>welcome</html>`, false},
-		{"sealed or standby", 503, `{"initialized":true,"sealed":true}`, false},
+		{"answered as to a token's holder", 200, `{"request_id":"07d7","data":{"display_name":"token","policies":["root"]}}`, true, false},
+		{"permission denied", 403, `{"errors":["permission denied"]}`, false, false},
+		{"missing client token, as older servers say", 400, `{"errors":["missing client token"]}`, false, false},
+		{"some other service", 200, `<html>welcome</html>`, false, false},
+		{"no such page on another service", 404, `not found`, false, false},
+		// A sealed server answers nobody, token or not.
+		{"sealed", 503, `{"errors":["Vault is sealed"]}`, false, true},
 	}
 
 	for _, tc := range cases {
@@ -313,10 +462,10 @@ func TestVaultNoAuthHandlerReadsTheHealthEndpoint(t *testing.T) {
 			target := stub.target(t, "vault.example:"+stub.port(), false)
 
 			ok, err := VaultNoAuthHandler(context.Background(), testDialer(t), 2*time.Second, target, &Credential{})
-			if ok != tc.want || err != nil {
-				t.Errorf("handler returned (%v, %v), want (%v, nil)", ok, err, tc.want)
+			if ok != tc.want || (err != nil) != tc.wantErr {
+				t.Errorf("handler returned (%v, %v), want (%v, error: %v)", ok, err, tc.want, tc.wantErr)
 			}
-			want := seen{Method: "GET", URI: "/v1/sys/health", Host: "vault.example:" + stub.port()}
+			want := seen{Method: "GET", URI: "/v1/auth/token/lookup-self", Host: "vault.example:" + stub.port()}
 			if got := stub.request(); got != want {
 				t.Errorf("request:\n got %+v\nwant %+v", got, want)
 			}

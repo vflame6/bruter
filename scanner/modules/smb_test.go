@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/asn1"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -353,9 +354,14 @@ func TestSMBHandlerReadsTheStatusOfARefusal(t *testing.T) {
 		// password or wrong: reported as cracked, such an account would be a
 		// false finding with the first password tried.
 		{"account restriction", 0xC000006E, false, false},
-		// The account is out of use, whatever the password.
-		{"account disabled", 0xC0000072, false, false},
-		{"account locked out", 0xC0000234, false, false},
+		// Windows looks at the password before it looks at whether the
+		// account is in use: a wrong one is a logon failure on a disabled
+		// account as on any other.
+		{"account disabled", 0xC0000072, true, false},
+		{"account expired", 0xC0000193, true, false},
+		// A locked account is the exception: it gets this whatever the
+		// password, which has not been tested then.
+		{"account locked out", 0xC0000234, false, true},
 		// Not about the credential: the server cannot reach a domain controller.
 		{"no logon servers", 0xC000005E, false, true},
 	}
@@ -368,6 +374,9 @@ func TestSMBHandlerReadsTheStatusOfARefusal(t *testing.T) {
 			ok, err := attempt(t, SMBHandler, server.target(), "alice", "not-the-password")
 			if ok != tc.want || (err != nil) != tc.wantErr {
 				t.Errorf("status 0x%08X: handler returned (%v, %v), want (%v, error: %v)", tc.status, ok, err, tc.want, tc.wantErr)
+			}
+			if locked := tc.status == 0xC0000234; errors.Is(err, ErrAccountLocked) != locked {
+				t.Errorf("the error says that the account is locked: %v, want %v (%v)", !locked, locked, err)
 			}
 			if tc.wantErr && err != nil && !strings.Contains(err.Error(), fmt.Sprintf("0x%08X", tc.status)) {
 				t.Errorf("error = %v, want it to name the status 0x%08X", err, tc.status)

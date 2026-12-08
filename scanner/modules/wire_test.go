@@ -470,7 +470,9 @@ func TestSOCKS5HandlerNegotiatesUsernamePassword(t *testing.T) {
 	}{
 		{"credentials accepted", []byte{0x05, 0x02}, 0x00, true, false, wire},
 		{"credentials refused", []byte{0x05, 0x02}, 0x01, false, false, wire},
-		{"no acceptable method", []byte{0x05, 0xFF}, 0, false, false, "\x05\x01\x02"},
+		// The proxy takes no user name and password at all, so none was
+		// refused: an open proxy, or one that wants another kind of logon.
+		{"no acceptable method", []byte{0x05, 0xFF}, 0, false, true, "\x05\x01\x02"},
 		{"unexpected method", []byte{0x05, 0x00}, 0, false, true, "\x05\x01\x02"},
 		{"server hangs up", nil, 0, false, true, ""},
 	}
@@ -547,13 +549,21 @@ func TestMemcachedHandlerSendsSASLPlainAndReadsTheStatus(t *testing.T) {
 		name    string
 		reply   []byte
 		want    bool
-		wantErr bool
+		wantErr string // a fragment of the error, "" for none
 	}{
-		{"authenticated", response(0x81, 0x0000), true, false},
-		{"auth error", response(0x81, 0x0020), false, false},
-		{"auth error, older servers", response(0x81, 0x0008), false, false},
-		{"not a memcached response", response(0x00, 0x0000), false, false},
-		{"reply cut short", response(0x81, 0x0000)[:10], false, true},
+		{"authenticated", response(0x81, 0x0000), true, ""},
+		{"auth error", response(0x81, 0x0020), false, ""},
+		{"auth error, older servers", response(0x81, 0x0008), false, ""},
+		// A server started without -S does not know the command: it asks
+		// nobody for a credential, which is no refusal of this one.
+		{"SASL switched off", response(0x81, 0x0081), false, "memcached: the server has SASL switched off and asks for no credential (nothing to test)"},
+		// Neither do the rest say anything about the credential: a server
+		// that is out of memory or busy, a mechanism with a further step.
+		{"out of memory", response(0x81, 0x0082), false, "memcached: unexpected status 0x0082"},
+		{"busy", response(0x81, 0x0085), false, "memcached: unexpected status 0x0085"},
+		{"a further step asked for", response(0x81, 0x0021), false, "memcached: unexpected status 0x0021"},
+		{"not a memcached response", response(0x00, 0x0000), false, "memcached: not a reply in the binary protocol"},
+		{"reply cut short", response(0x81, 0x0000)[:10], false, "EOF"},
 	}
 
 	for _, tc := range cases {
@@ -569,13 +579,126 @@ func TestMemcachedHandlerSendsSASLPlainAndReadsTheStatus(t *testing.T) {
 			})
 
 			ok, err := attempt(t, MemcachedHandler, target, "alice", "secret")
-			if ok != tc.want || (err != nil) != tc.wantErr {
-				t.Errorf("handler returned (%v, %v), want (%v, error: %v)", ok, err, tc.want, tc.wantErr)
+			if ok != tc.want {
+				t.Errorf("verdict = %v, want %v (error: %v)", ok, tc.want, err)
+			}
+			switch {
+			case tc.wantErr == "" && err != nil:
+				t.Errorf("unexpected error: %v", err)
+			case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
+				t.Errorf("error = %v, want one containing %q", err, tc.wantErr)
 			}
 			if !bytes.Equal(got.get(), wantRequest) {
 				t.Errorf("request on the wire = % x, want % x", got.get(), wantRequest)
 			}
 		})
+	}
+}
+
+// TestMemcachedNoAuthHandlerAsksWithoutALogon: the check sends a command that
+// needs a logon where SASL is on. It asks in the binary protocol, which is
+// all a server with SASL on speaks: that one answers at once, with a
+// refusal, where a line of the text protocol would leave the check waiting.
+// A server that keeps quiet may be one set up for the text protocol alone,
+// which is asked next.
+func TestMemcachedNoAuthHandlerAsksWithoutALogon(t *testing.T) {
+	noop := make([]byte, 24)
+	noop[0], noop[1] = 0x80, 0x0a
+	binaryReply := func(status uint16) string {
+		header := make([]byte, 24)
+		header[0], header[1] = 0x81, 0x0a
+		binary.BigEndian.PutUint16(header[6:8], status)
+		return string(header)
+	}
+	const quiet = "\x00quiet" // the server reads and says nothing
+
+	cases := []struct {
+		name    string
+		replies []string // one for each connection, in order
+		want    bool
+		wantErr string
+		sent    []string
+	}{
+		{"open", []string{binaryReply(0x0000)}, true, "", []string{string(noop)}},
+		{"SASL on", []string{binaryReply(0x0020)}, false, "", []string{string(noop)}},
+		{"SASL on, an early server", []string{binaryReply(0x0008)}, false, "", []string{string(noop)}},
+		{"busy", []string{binaryReply(0x0085)}, false, "memcached: unexpected status 0x0085", []string{string(noop)}},
+		{"open, text protocol only", []string{quiet, "VERSION 1.6.46\r\n"}, true, "", []string{string(noop), "version\r\n"}},
+		{"another service", []string{"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n", "HTTP/1.1 400 Bad Request\r\n\r\n"}, false, "", []string{string(noop), "version\r\n"}},
+		{"no answer either way", []string{quiet, quiet}, false, "timeout", []string{string(noop), "version\r\n"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				mu   sync.Mutex
+				sent []string
+			)
+			target := startServer(t, func(conn net.Conn) {
+				mu.Lock()
+				nth := len(sent)
+				sent = append(sent, "")
+				mu.Unlock()
+
+				// What the handler opens with: a binary header, or a line.
+				request := make([]byte, 24)
+				n, _ := io.ReadAtLeast(conn, request, len("version\r\n"))
+				if n > 0 && request[0] == 0x80 {
+					m, _ := io.ReadFull(conn, request[n:])
+					n += m
+				}
+				mu.Lock()
+				sent[nth] = string(request[:n])
+				mu.Unlock()
+
+				if nth >= len(tc.replies) || tc.replies[nth] == quiet {
+					_, _ = io.Copy(io.Discard, conn)
+					return
+				}
+				_, _ = io.WriteString(conn, tc.replies[nth])
+			})
+
+			ok, err := MemcachedNoAuthHandler(context.Background(), testDialer(t), 300*time.Millisecond, target, &Credential{})
+			if ok != tc.want {
+				t.Errorf("verdict = %v, want %v (error: %v)", ok, tc.want, err)
+			}
+			switch {
+			case tc.wantErr == "" && err != nil:
+				t.Errorf("unexpected error: %v", err)
+			case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
+				t.Errorf("error = %v, want one containing %q", err, tc.wantErr)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.Equal(sent, tc.sent) {
+				t.Errorf("the server was sent %q, want %q", sent, tc.sent)
+			}
+		})
+	}
+}
+
+// TestMemcachedHandlerSaysOnceThatSASLIsOff: the error alone shows in debug
+// mode only, and a run that found nothing would read as "nothing to find" on
+// a cache that is open to whoever connects.
+func TestMemcachedHandlerSaysOnceThatSASLIsOff(t *testing.T) {
+	warned.Clear()
+	log := captureLog(t)
+	reply := make([]byte, 24)
+	reply[0], reply[1], reply[7] = 0x81, 0x21, 0x81
+	target := startServer(t, func(conn net.Conn) {
+		_, _ = io.CopyN(io.Discard, conn, 24)
+		_, _ = conn.Write(reply)
+	})
+
+	for range 2 {
+		_, err := attempt(t, MemcachedHandler, target, "alice", "secret")
+		if !errors.Is(err, ErrNothingToTest) {
+			t.Errorf("the error does not say that there is nothing to test: %v", err)
+		}
+	}
+	if got := strings.Count(log.String(), "the server has SASL switched off and asks for no credential"); got != 1 {
+		t.Errorf("the console says so %d time(s), want once: %q", got, log)
 	}
 }
 
@@ -619,6 +742,26 @@ func TestSOCKS5HandlerDoesNotSendWhatTheProtocolCannotCarry(t *testing.T) {
 	}
 }
 
+// TestCobaltStrikeHandlerTakesNoAnswerInTimeForNoVerdict: a team server that
+// hangs up has refused the password, but one that says nothing until the
+// attempt's time is up has not judged it.
+func TestCobaltStrikeHandlerTakesNoAnswerInTimeForNoVerdict(t *testing.T) {
+	certificate := newFakeNLA(t).certificate
+	release := make(chan struct{})
+	target := encrypted(startServer(t, func(raw net.Conn) {
+		conn := tls.Server(raw, &tls.Config{Certificates: []tls.Certificate{certificate}})
+		if _, err := io.ReadFull(conn, make([]byte, 261)); err == nil {
+			<-release
+		}
+	}))
+	t.Cleanup(func() { close(release) })
+
+	ok, err := CobaltStrikeHandler(context.Background(), testDialer(t), 200*time.Millisecond, target, &Credential{Password: "teamserver"})
+	if ok || err == nil {
+		t.Errorf("handler returned (%v, %v), want an error", ok, err)
+	}
+}
+
 func TestCobaltStrikeHandlerSendsTheTeamPassword(t *testing.T) {
 	certificate := newFakeNLA(t).certificate
 	accept := []byte{0x00, 0x00, 0xca, 0xfe}
@@ -649,14 +792,17 @@ func TestCobaltStrikeHandlerSendsTheTeamPassword(t *testing.T) {
 		password string
 		reply    []byte
 		want     bool
+		wantErr  bool
 		sent     bool
 	}{
-		{"accepted", "teamserver", accept, true, true},
-		{"refused", "teamserver", []byte{0, 0, 0, 0}, false, true},
-		{"longest password the length byte holds", strings.Repeat("p", 255), accept, true, true},
+		{"accepted", "teamserver", accept, true, false, true},
+		{"refused", "teamserver", []byte{0, 0, 0, 0}, false, false, true},
+		// A team server may hang up on a wrong password without a word.
+		{"refused by hanging up", "teamserver", nil, false, false, true},
+		{"longest password the length byte holds", strings.Repeat("p", 255), accept, true, false, true},
 		// One byte more and the length would wrap to zero: not a password the
 		// protocol can express, so nothing is sent.
-		{"password too long for the length byte", strings.Repeat("p", 256), accept, false, false},
+		{"password too long for the length byte", strings.Repeat("p", 256), accept, false, false, false},
 	}
 
 	for _, tc := range cases {
@@ -666,8 +812,8 @@ func TestCobaltStrikeHandlerSendsTheTeamPassword(t *testing.T) {
 			target := teamServer(&got, tc.reply, &connections)
 
 			ok, err := attempt(t, CobaltStrikeHandler, target, "", tc.password)
-			if ok != tc.want || err != nil {
-				t.Errorf("handler returned (%v, %v), want (%v, nil)", ok, err, tc.want)
+			if ok != tc.want || (err != nil) != tc.wantErr {
+				t.Errorf("handler returned (%v, %v), want (%v, error: %v)", ok, err, tc.want, tc.wantErr)
 			}
 			switch {
 			case tc.sent && !bytes.Equal(got.get(), packetFor(tc.password)):
@@ -689,6 +835,26 @@ func ts3Server(t *testing.T, got *capture, greeting, reply string) *Target {
 		got.set(line[:n])
 		_, _ = conn.Write([]byte(reply))
 	})
+}
+
+// TestTeamSpeakHandlerEscapesTheCredential: a ServerQuery command is a line of
+// words, with a space between them and a pipe between lists. A name or
+// password that holds either, or a slash or backslash, goes out escaped; sent
+// as it is, the server reads another command than the one meant, and the right
+// password for such an account is never the one it is asked about.
+func TestTeamSpeakHandlerEscapesTheCredential(t *testing.T) {
+	const greeting = "TS3\n\rWelcome to the TeamSpeak 3 ServerQuery interface, type \"help\" for a list of commands.\n\r"
+
+	var got capture
+	target := ts3Server(t, &got, greeting, "error id=0 msg=ok\n\r")
+
+	ok, err := attempt(t, TeamSpeakHandler, target, "query admin", `Autumn 2026/x|y\z`+"\t!")
+	if !ok || err != nil {
+		t.Errorf("handler returned (%v, %v), want (true, nil)", ok, err)
+	}
+	if want := `login query\sadmin Autumn\s2026\/x\py\\z\t!` + "\n"; string(got.get()) != want {
+		t.Errorf("the server was sent %q, want %q", got.get(), want)
+	}
 }
 
 // TestTeamSpeakHandlerReadsTheErrorIDOfTheLogin: every ServerQuery command is

@@ -2,12 +2,27 @@ package modules
 
 import (
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"sync"
 
 	"github.com/vflame6/bruter/logger"
 	"github.com/vflame6/bruter/utils"
 )
+
+// ErrNothingToTest is in the error of an attempt on a service that was reached
+// and has no credential to find: it asks a client for none, or for a kind
+// the module does not send. It tells the scanner apart from a service that
+// did not answer: the wordlist is pointless on the target, and the module's
+// checks still apply to it.
+var ErrNothingToTest = errors.New("nothing to test")
+
+// ErrAccountLocked is in the error of an attempt that the server turned down
+// because the account is locked, blocked or disabled, as it would have with
+// any password. The credential has not been tested. Nothing is wrong with
+// the server, though, and asking again soon gets the same answer: the
+// scanner counts such an attempt apart from one that got no answer.
+var ErrAccountLocked = errors.New("account locked")
 
 // warned holds the keys warnOnce has printed for.
 var warned sync.Map

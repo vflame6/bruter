@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,33 +22,60 @@ func NNTPHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout ti
 	}
 	defer func() { _ = conn.Close() }()
 
-	// Send AUTHINFO USER.
-	if _, err = fmt.Fprintf(conn, "AUTHINFO USER %s\r\n", credential.Username); err != nil {
-		return false, err
-	}
-	resp, err := reader.ReadString('\n')
+	// Send AUTHINFO USER. 381 asks for the password; 281 is a server that
+	// needs none for this user, who is in.
+	code, reply, err := nntpAsk(conn, reader, "AUTHINFO USER %s", credential.Username)
 	if err != nil {
 		return false, err
 	}
-	// 381 = password required; anything else is taken for a refusal.
-	if !strings.HasPrefix(resp, "381") {
-		return false, nil
+	if code == nntpPasswordRequired {
+		code, reply, err = nntpAsk(conn, reader, "AUTHINFO PASS %s", credential.Password)
+		if err != nil {
+			return false, err
+		}
 	}
 
-	// Send AUTHINFO PASS.
-	if _, err = fmt.Fprintf(conn, "AUTHINFO PASS %s\r\n", credential.Password); err != nil {
-		return false, err
-	}
-	resp, err = reader.ReadString('\n')
-	if err != nil {
-		return false, err
-	}
-
-	// 281 = authentication accepted.
-	if strings.HasPrefix(resp, "281") {
+	// The verdict is in the code (RFC 4643, 2.3.2).
+	switch code {
+	case nntpAccepted:
 		return true, nil
+	case nntpRejected:
+		return false, nil
+	case nntpEncryptionRequired:
+		// The server will not look at a credential sent in the clear, so it
+		// has not judged this one.
+		err = fmt.Errorf("nntp: the server wants encryption before a logon, and none of what was sent was looked at (%w)", ErrNothingToTest)
+		warnOnce("nntp-encryption/"+target.Addr(), "%v (%s; its TLS port, 563 as a rule, may take the logon)", err, target.Addr())
+		return false, err
 	}
-	return false, nil
+	return false, fmt.Errorf("nntp: unexpected answer to the logon: %s", reply)
+}
+
+// Reply codes of an NNTP logon (RFC 4643).
+const (
+	nntpAccepted           = 281
+	nntpPasswordRequired   = 381
+	nntpRejected           = 481
+	nntpEncryptionRequired = 483
+)
+
+// nntpAsk sends a command and reads the one line that answers it. It returns
+// the reply's code and the line without its ending.
+func nntpAsk(conn net.Conn, reader *bufio.Reader, format string, args ...any) (int, string, error) {
+	if _, err := fmt.Fprintf(conn, format+"\r\n", args...); err != nil {
+		return 0, "", err
+	}
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		return 0, "", err
+	}
+	line = strings.TrimSpace(line)
+	digits, _, _ := strings.Cut(line, " ")
+	code, err := strconv.Atoi(digits)
+	if err != nil {
+		return 0, "", fmt.Errorf("nntp: not an NNTP reply: %q", line)
+	}
+	return code, line, nil
 }
 
 // NNTPNoAuthHandler checks if an NNTP server allows access without authentication.

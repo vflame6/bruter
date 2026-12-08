@@ -69,12 +69,14 @@ func stillOpen(open *atomic.Int32) int32 {
 type outcome struct {
 	valid  bool
 	failed bool // the handler returned an error
+	locked bool // and the error says that the account is locked
 }
 
 var (
-	accepted = outcome{valid: true}
-	refused  = outcome{}
-	errored  = outcome{failed: true}
+	accepted  = outcome{valid: true}
+	refused   = outcome{}
+	errored   = outcome{failed: true}
+	notTested = outcome{failed: true, locked: true}
 )
 
 func (o outcome) String() string {
@@ -85,12 +87,14 @@ func (o outcome) String() string {
 		return "(false, nil)"
 	case errored:
 		return "(false, error)"
+	case notTested:
+		return "(false, error: the account is locked)"
 	}
 	return "(true, error)"
 }
 
 func outcomeOf(valid bool, err error) outcome {
-	return outcome{valid: valid, failed: err != nil}
+	return outcome{valid: valid, failed: err != nil, locked: errors.Is(err, ErrAccountLocked)}
 }
 
 // --- SSH ---
@@ -721,18 +725,18 @@ func TestSMPPHandlerBindsAsATransceiverAndReadsTheStatus(t *testing.T) {
 		{"ESME_RINVPASWD, invalid password", 0x0E, "\x00", refused},
 		{"ESME_RINVSYSID, invalid system id", 0x0F, "\x00", refused},
 		{"ESME_RBINDFAIL, bind failed", 0x0D, "\x00", refused},
-		{"ESME_RINVBNDSTS, incorrect bind status", 0x04, "\x00", refused},
-		// Pinned as found: the module's search for "invalid system" in the
-		// error also catches "Invalid system_type field", which is about the
-		// empty system_type the module sends and not about the account.
-		{"ESME_RINVSYSTYP, invalid system type", 0x53, "\x00", refused},
+		// The protocol has an SMSC leave the body out of an answer that
+		// reports an error (SMPP 3.4, 4.1.6).
+		{"ESME_RINVPASWD answered with a header alone", 0x0E, "", refused},
+		{"ESME_RINVSYSID answered with a header alone", 0x0F, "", refused},
+		// Not about the account: the client is bound already, the SMSC wants
+		// a system type with every bind, or it has trouble of its own.
+		{"ESME_RINVBNDSTS, incorrect bind status", 0x04, "\x00", errored},
+		{"ESME_RINVSYSTYP, invalid system type", 0x53, "\x00", errored},
 		{"ESME_RSYSERR, system error", 0x08, "\x00", errored},
 		{"ESME_RALYBND, already bound", 0x05, "\x00", errored},
 		{"ESME_RTHROTTLED, throttled", 0x58, "\x00", errored},
-		// Pinned as found: an SMSC may leave the body out of a response that
-		// reports an error. The client library then fails to parse the
-		// response, and a refused password comes back as an error.
-		{"ESME_RINVPASWD answered with a header alone", 0x0E, "", errored},
+		{"ESME_RTHROTTLED answered with a header alone", 0x58, "", errored},
 	}
 
 	for _, tc := range cases {
@@ -885,6 +889,10 @@ type fakeMySQL struct {
 	turnAway []byte
 	// refusal replaces the ERR 1045 a bad logon is answered with.
 	refusal []byte
+	// held, when set, is what a logon with the right password is answered
+	// with in place of OK: the server took the password and will not let
+	// the account in all the same.
+	held []byte
 
 	mu          sync.Mutex
 	connections int
@@ -968,6 +976,11 @@ func (f *fakeMySQL) serve(conn net.Conn) {
 		_, _ = conn.Write(mysqlPacket(sequence+1, refusal))
 		return
 	}
+	if f.held != nil {
+		f.note(transport + " " + string(user) + ": right password, held")
+		_, _ = conn.Write(mysqlPacket(sequence+1, f.held))
+		return
+	}
 	f.note(transport + " " + string(user) + ": let in")
 	_, _ = conn.Write(mysqlPacket(sequence+1, mysqlOK))
 
@@ -991,6 +1004,8 @@ func TestMySQLHandlerLogsOnAndReadsTheServersAnswer(t *testing.T) {
 	hostNotAllowed := mysqlError(1130, "", "Host '127.0.0.1' is not allowed to connect to this MySQL server")
 	socketOnly := mysqlError(1698, "28000", "Access denied for user 'root'@'localhost'")
 	locked := mysqlError(3118, "HY000", "Access denied for user 'root'@'127.0.0.1'. Account is locked.")
+	expired := mysqlError(1862, "HY000", "Your password has expired. To log in you must change it using a client that supports expired passwords.")
+	blocked := mysqlError(3955, "HY000", "Access denied for user 'root'@'127.0.0.1'. Account is blocked for 1 day(s) (1 day(s) remaining) due to 2 consecutive failed logins.")
 
 	cases := []struct {
 		name               string
@@ -1038,13 +1053,28 @@ func TestMySQLHandlerLogsOnAndReadsTheServersAnswer(t *testing.T) {
 			want: refused, wantLogon: "plain root: refused",
 		},
 		{
-			// Pinned as found: the server says the account is locked, which
-			// no password changes, and the module reads "Access denied" as
-			// this password being wrong.
-			name:     "a locked account",
-			server:   &fakeMySQL{user: "root", password: "Autumn2026!", refusal: locked},
+			// MySQL 8 says this to the right password only: a wrong one for
+			// the same account gets the plain 1045.
+			name:     "the right password of a locked account",
+			server:   &fakeMySQL{user: "root", password: "Autumn2026!", held: locked},
+			username: "root", password: "Autumn2026!",
+			want: accepted, wantLogon: "plain root: right password, held",
+		},
+		{
+			// Likewise.
+			name:     "the right password, expired",
+			server:   &fakeMySQL{user: "root", password: "Autumn2026!", held: expired},
+			username: "root", password: "Autumn2026!",
+			want: accepted, wantLogon: "plain root: right password, held",
+		},
+		{
+			// After too many failed logons in a row the server answers every
+			// password alike for a day or more, the right one included. This
+			// one was not tested.
+			name:     "an account blocked for failed logons",
+			server:   &fakeMySQL{user: "root", password: "Autumn2026!", refusal: blocked},
 			username: "root", password: "Winter2026!",
-			want: refused, wantLogon: "plain root: refused",
+			want: notTested, wantLogon: "plain root: refused",
 		},
 		{
 			// Not about the account: the server has no room for the client.
@@ -1315,6 +1345,8 @@ func (f *fakeMSSQL) serve(conn net.Conn) {
 
 func TestMSSQLHandlerLogsOnAndReadsTheServersAnswer(t *testing.T) {
 	mustChange := tdsError(18488, "Login failed for user 'sa'.  Reason: The password of the account must be changed.")
+	disabled := tdsError(18470, "Login failed for user 'sa'. Reason: The account is disabled.")
+	noDatabase := tdsError(4062, "Cannot open user default database. Using master database instead.")
 	noRoom := tdsError(17809, "Could not connect because the maximum number of '1' user connections has already been reached.")
 
 	cases := []struct {
@@ -1368,12 +1400,24 @@ func TestMSSQLHandlerLogsOnAndReadsTheServersAnswer(t *testing.T) {
 			want: accepted, wantLogon: "sa:Autumn 2026!",
 		},
 		{
-			// Pinned as found: the server only says this to a client that
-			// gave the right password, and the module reads "Login failed".
+			// SQL Server says each of these to the right password only: a
+			// wrong one for the same login gets the plain 18456.
 			name:     "the right password, which the server wants changed",
 			server:   &fakeMSSQL{user: "sa", password: "Autumn2026!", answer: mustChange},
 			username: "sa", password: "Autumn2026!",
-			want: refused, wantLogon: "sa:Autumn2026!",
+			want: accepted, wantLogon: "sa:Autumn2026!",
+		},
+		{
+			name:     "the right password of a disabled login",
+			server:   &fakeMSSQL{user: "sa", password: "Autumn2026!", answer: disabled},
+			username: "sa", password: "Autumn2026!",
+			want: accepted, wantLogon: "sa:Autumn2026!",
+		},
+		{
+			name:     "the right password of a login whose default database is gone",
+			server:   &fakeMSSQL{user: "sa", password: "Autumn2026!", answer: noDatabase},
+			username: "sa", password: "Autumn2026!",
+			want: accepted, wantLogon: "sa:Autumn2026!",
 		},
 		{
 			// Not about the login: the server has no room for the client.
@@ -1453,6 +1497,13 @@ func TestFirebirdHandlerReadsTheServersError(t *testing.T) {
 	}{
 		// "Your user name and password are not defined."
 		{"isc_login", firebirdsql.ISCLogin, refused},
+		// The server looks for the database once the logon is through, so
+		// this is what the right password gets where the database asked for
+		// is not there. Firebird 5 says it of the example database, which
+		// few servers still have.
+		{"isc_io_error, no such database", firebirdsql.ISCIoError, accepted},
+		// A fault of the server's own during the logon is no verdict.
+		{"isc_login_error, error during login", firebirdsql.ISCLoginError, errored},
 		{"isc_unavailable, unavailable database", firebirdsql.ISCUnavailable, errored},
 		{"isc_connect_reject, connection rejected by remote interface", firebirdsql.ISCConnectReject, errored},
 	}
@@ -1507,7 +1558,12 @@ func (c stubConn) Close() error {
 func TestPingSQLTurnsAPingIntoAVerdictAndClosesTheHandle(t *testing.T) {
 	denied := errors.New("logon denied")
 	unreachable := errors.New("no route to host")
-	reading := func(err error, _ bool) bool { return err == denied }
+	reading := func(err error) (bool, error) {
+		if err == denied {
+			return false, nil
+		}
+		return false, err
+	}
 
 	cases := []struct {
 		name    string
@@ -1545,28 +1601,22 @@ func TestPingSQLTurnsAPingIntoAVerdictAndClosesTheHandle(t *testing.T) {
 	}
 }
 
-// TestPingSQLTellsTheModuleWhetherItsTimeWasUp: an error that comes back once
-// the attempt's time is over may be about that and nothing else, so the module
-// is told, and a ping is not waited for any longer than that.
-func TestPingSQLTellsTheModuleWhetherItsTimeWasUp(t *testing.T) {
-	unreachable := errors.New("no route to host")
-	fails := func(context.Context) (driver.Conn, error) { return nil, unreachable }
+// TestPingSQLGivesAPingItsTimeAndNoMore: a ping is not waited for any longer
+// than the attempt's timeout, nor past the end of the run.
+func TestPingSQLGivesAPingItsTimeAndNoMore(t *testing.T) {
 	// A server that takes the connection and says nothing.
-	waits := func(ctx context.Context) (driver.Conn, error) {
+	waits := stubConnector(func(ctx context.Context) (driver.Conn, error) {
 		<-ctx.Done()
 		return nil, ctx.Err()
-	}
+	})
 
 	cases := []struct {
 		name        string
-		connect     stubConnector
 		timeout     time.Duration
 		cancelAfter time.Duration // the run is cancelled then; 0 for never
-		wantExpired bool
 	}{
-		{"an error within the time allowed", fails, time.Minute, 0, false},
-		{"the time allowed runs out", waits, 50 * time.Millisecond, 0, true},
-		{"the run is cancelled", waits, time.Minute, 50 * time.Millisecond, true},
+		{"the time allowed runs out", 50 * time.Millisecond, 0},
+		{"the run is cancelled", time.Minute, 50 * time.Millisecond},
 	}
 
 	for _, tc := range cases {
@@ -1577,27 +1627,15 @@ func TestPingSQLTellsTheModuleWhetherItsTimeWasUp(t *testing.T) {
 				time.AfterFunc(tc.cancelAfter, cancel)
 			}
 
-			type told struct {
-				outcome
-				asked, expired bool
-			}
-			done := make(chan told, 1)
+			done := make(chan outcome, 1)
 			go func() {
-				var got told
-				got.outcome = outcomeOf(pingSQL(ctx, sql.OpenDB(tc.connect), tc.timeout, func(_ error, expired bool) bool {
-					got.asked, got.expired = true, expired
-					return false
-				}))
-				done <- got
+				done <- outcomeOf(pingSQL(ctx, sql.OpenDB(waits), tc.timeout, func(err error) (bool, error) { return false, err }))
 			}()
 
 			select {
 			case got := <-done:
-				if got.outcome != errored {
-					t.Errorf("pingSQL returned %v, want %v", got.outcome, errored)
-				}
-				if !got.asked || got.expired != tc.wantExpired {
-					t.Errorf("the module was asked: %v, and told its time was up: %v, want %v", got.asked, got.expired, tc.wantExpired)
+				if got != errored {
+					t.Errorf("pingSQL returned %v, want %v", got, errored)
 				}
 			case <-time.After(3 * time.Second):
 				t.Fatal("pingSQL is still waiting on the ping")
@@ -1616,72 +1654,116 @@ func dialRefused(port int) error {
 	}
 }
 
-// TestSQLRefusalsAreReadFromTheErrorText: a driver reports a refused logon as
-// an error like any other, and each module picks it out by what the error
-// says. The errors here are of the drivers' own types and carry the servers'
-// wording.
-func TestSQLRefusalsAreReadFromTheErrorText(t *testing.T) {
-	const late = true // the ping's time was up when the error came back
+// TestSQLServersAnswersAreReadByTheirCode: a driver reports a refused logon as
+// an error like any other, and each module picks the server's answer out by
+// its code. The text changes with the server's version and language, and a
+// number in it may be anything: a port, an address. Every answer here was
+// taken from a real server (MySQL 8, SQL Server 2022, Firebird 5).
+func TestSQLServersAnswersAreReadByTheirCode(t *testing.T) {
+	target := &Target{IP: net.IPv4(10, 0, 0, 5), Port: 3306}
+	mysqlReading := func(err error) (bool, error) { return mysqlVerdict(err, target, "scott") }
+	mssqlReading := func(err error) (bool, error) { return mssqlVerdict(err, target, "scott") }
+	firebirdReading := func(err error) (bool, error) { return firebirdVerdict(err, target, "scott", "employee") }
 
-	mysqlDenied := &mysql.MySQLError{Number: 1045, SQLState: [5]byte{'2', '8', '0', '0', '0'}, Message: "Access denied for user 'root'@'10.0.0.9' (using password: YES)"}
-	mssqlFailed := mssql.Error{Number: 18456, State: 8, Class: 14, Message: "login error: Login failed for user 'sa'."}
-	firebirdLogin := &firebirdsql.FbError{GDSCodes: []int{firebirdsql.ISCLogin}, Message: "Your user name and password are not defined. Ask your database administrator to set up a Firebird login.\n"}
+	myErr := func(number uint16, message string) error { return &mysql.MySQLError{Number: number, Message: message} }
+	msErr := func(number int32, message string) error { return mssql.Error{Number: number, Message: message} }
+	fbErr := func(message string, codes ...int) error {
+		return &firebirdsql.FbError{GDSCodes: codes, Message: message}
+	}
 
 	cases := []struct {
 		module  string
-		reading func(err error, expired bool) bool
+		reading func(error) (bool, error)
 		name    string
 		err     error
-		expired bool
-		want    bool
+		want    outcome
+		says    string // on the console; "" for nothing
 	}{
-		{"mysql", mysqlRefused, "error 1045, access denied", mysqlDenied, !late, true},
-		{"mysql", mysqlRefused, "error 1045 from a server that speaks French", &mysql.MySQLError{Number: 1045, SQLState: [5]byte{'2', '8', '0', '0', '0'}, Message: "Accès refusé pour l'utilisateur: 'root'@'@10.0.0.9' (mot de passe: OUI)"}, !late, true},
-		{"mysql", mysqlRefused, "error 1698, access denied to a socket-only account", &mysql.MySQLError{Number: 1698, SQLState: [5]byte{'2', '8', '0', '0', '0'}, Message: "Access denied for user 'root'@'localhost'"}, !late, true},
-		{"mysql", mysqlRefused, "error 1040, too many connections", &mysql.MySQLError{Number: 1040, Message: "Too many connections"}, !late, false},
-		{"mysql", mysqlRefused, "a connection that broke", mysql.ErrInvalidConn, !late, false},
-		{"mysql", mysqlRefused, "a ping that ran out of time", context.DeadlineExceeded, late, false},
-		{"mysql", mysqlRefused, "a port nothing listens on", dialRefused(3306), !late, false},
-		// Pinned as found: the number is looked for anywhere in the error, and
-		// a network error names the address, so an unreachable server on such
-		// a port reads as one that refused the password.
-		{"mysql", mysqlRefused, "a port nothing listens on, with 1045 in its number", dialRefused(31045), !late, true},
+		{"mysql", mysqlReading, "1045, access denied", myErr(1045, "Access denied for user 'scott'@'10.0.0.9' (using password: YES)"), refused, ""},
+		{"mysql", mysqlReading, "1045 from a server that speaks French", myErr(1045, "Accès refusé pour l'utilisateur: 'scott'@'@10.0.0.9' (mot de passe: OUI)"), refused, ""},
+		{"mysql", mysqlReading, "1698, an account that logs on through the socket only", myErr(1698, "Access denied for user 'scott'@'localhost'"), refused, ""},
+		// Said to the right password only.
+		{"mysql", mysqlReading, "3118, the account is locked", myErr(3118, "Access denied for user 'scott'@'10.0.0.9'. Account is locked."), accepted, "scott's password is correct, but the account is locked"},
+		{"mysql", mysqlReading, "1862, the password has expired", myErr(1862, "Your password has expired. To log in you must change it using a client that supports expired passwords."), accepted, "scott's password is correct but has expired"},
+		// Said whatever the password: it has not been tested.
+		{"mysql", mysqlReading, "3955, blocked for failed logons", myErr(3955, "Access denied for user 'scott'@'10.0.0.9'. Account is blocked for 1 day(s) (1 day(s) remaining) due to 2 consecutive failed logins."), notTested, "account scott is blocked for failed logons"},
+		{"mysql", mysqlReading, "1040, too many connections", myErr(1040, "Too many connections"), errored, ""},
+		{"mysql", mysqlReading, "1130, a client host the server does not serve", myErr(1130, "Host '10.0.0.9' is not allowed to connect to this MySQL server"), errored, ""},
+		{"mysql", mysqlReading, "a connection that broke", mysql.ErrInvalidConn, errored, ""},
+		{"mysql", mysqlReading, "a ping that ran out of time", context.DeadlineExceeded, errored, ""},
+		{"mysql", mysqlReading, "a port nothing listens on, with 1045 in its number", dialRefused(31045), errored, ""},
 
-		{"mssql", mssqlRefused, "error 18456, login failed", mssqlFailed, !late, true},
-		{"mssql", mssqlRefused, "error 18456 from a server that speaks German", mssql.Error{Number: 18456, State: 8, Class: 14, Message: "login error: Fehler bei der Anmeldung für den Benutzer 'sa'."}, !late, true},
-		{"mssql", mssqlRefused, "error 18452, login from an untrusted domain", mssql.Error{Number: 18452, Message: "login error: Login failed. The login is from an untrusted domain and cannot be used with Integrated authentication."}, !late, true},
-		{"mssql", mssqlRefused, "error 17809, no connections left", mssql.Error{Number: 17809, Message: "login error: Could not connect because the maximum number of '1' user connections has already been reached."}, !late, false},
-		{"mssql", mssqlRefused, "a connection that broke", io.EOF, !late, false},
-		{"mssql", mssqlRefused, "a ping that ran out of time", context.DeadlineExceeded, late, false},
-		{"mssql", mssqlRefused, "a port nothing listens on", dialRefused(1433), !late, false},
-		// Pinned as found, as for MySQL.
-		{"mssql", mssqlRefused, "a port nothing listens on, numbered 18456", dialRefused(18456), !late, true},
+		{"mssql", mssqlReading, "18456, login failed", msErr(18456, "Login failed for user 'scott'."), refused, ""},
+		{"mssql", mssqlReading, "18456 from a server that speaks German", msErr(18456, "Fehler bei der Anmeldung für den Benutzer 'scott'."), refused, ""},
+		// Said to the right password only.
+		{"mssql", mssqlReading, "18488, the password must be changed", msErr(18488, "Login failed for user 'scott'.  Reason: The password of the account must be changed."), accepted, "scott's password is correct but must be changed"},
+		{"mssql", mssqlReading, "18487, the password has expired", msErr(18487, "Login failed for user 'scott'.  Reason: The password of the account has expired."), accepted, "scott's password is correct but must be changed"},
+		{"mssql", mssqlReading, "18470, the login is disabled", msErr(18470, "Login failed for user 'scott'. Reason: The account is disabled."), accepted, "scott's password is correct, but the login is disabled"},
+		{"mssql", mssqlReading, "4062, the login's default database is gone", msErr(4062, "Cannot open user default database. Using master database instead."), accepted, "scott's password is correct, but the login's default database cannot be opened"},
+		{"mssql", mssqlReading, "4064, the same, with the logon failed for it", msErr(4064, "Cannot open user default database. Login failed."), accepted, "scott's password is correct, but the login's default database cannot be opened"},
+		// Said whatever the password: it has not been tested.
+		{"mssql", mssqlReading, "18486, the login is locked out", msErr(18486, "Login failed for user 'scott' because the account is currently locked out. The system administrator can unlock it."), notTested, "login scott is locked out"},
+		{"mssql", mssqlReading, "17809, no connections left", msErr(17809, "Could not connect because the maximum number of '1' user connections has already been reached."), errored, ""},
+		{"mssql", mssqlReading, "a connection that broke", io.EOF, errored, ""},
+		{"mssql", mssqlReading, "a ping that ran out of time", context.DeadlineExceeded, errored, ""},
+		{"mssql", mssqlReading, "a port nothing listens on, numbered 18456", dialRefused(18456), errored, ""},
 
-		{"firebird", firebirdRefused, "isc_login, user name and password not defined", firebirdLogin, !late, true},
-		{"firebird", firebirdRefused, "isc_login_error, error during login", &firebirdsql.FbError{GDSCodes: []int{firebirdsql.ISCLoginError}, Message: "Error occurred during login, please check server firebird.log for details\n"}, !late, true},
-		// Pinned as found: the server cannot open its own user database, a
-		// fault no credential causes or cures, and the word "password" in
-		// its complaint makes that a refused logon.
-		{"firebird", firebirdRefused, "isc_psw_attach, the server's user database is out of reach", &firebirdsql.FbError{GDSCodes: []int{firebirdsql.ISCPswAttach}, Message: "cannot attach to password database\n"}, !late, true},
-		{"firebird", firebirdRefused, "isc_unavailable, unavailable database", &firebirdsql.FbError{GDSCodes: []int{firebirdsql.ISCUnavailable}, Message: "unavailable database\n"}, !late, false},
-		{"firebird", firebirdRefused, "a connection that broke", io.EOF, !late, false},
-		{"firebird", firebirdRefused, "a ping that ran out of time", context.DeadlineExceeded, late, false},
-		{"firebird", firebirdRefused, "a port nothing listens on", dialRefused(3050), !late, false},
-
-		// Pinned as found: the modules differ on a refusal that comes back
-		// when the ping's time is already up. MySQL and MSSQL read it for
-		// what it says; Firebird does not read an error that late.
-		{"mysql", mysqlRefused, "access denied, as the time runs out", mysqlDenied, late, true},
-		{"mssql", mssqlRefused, "login failed, as the time runs out", mssqlFailed, late, true},
-		{"firebird", firebirdRefused, "isc_login, as the time runs out", firebirdLogin, late, false},
+		{"firebird", firebirdReading, "isc_login, user name and password not defined", fbErr("Your user name and password are not defined. Ask your database administrator to set up a Firebird login.\n", firebirdsql.ISCLogin), refused, ""},
+		// The right password, and a database the server does not have.
+		{"firebird", firebirdReading, "isc_io_error, no such database", fbErr("I/O error during \"open\" operation for file \"employee\"\nError while trying to open file\nNo such file or directory", firebirdsql.ISCIoError, 335544734), accepted, `scott's password is correct; the server has no database "employee"`},
+		{"firebird", firebirdReading, "isc_login_error, error during login", fbErr("Error occurred during login, please check server firebird.log for details\n", firebirdsql.ISCLoginError), errored, ""},
+		{"firebird", firebirdReading, "isc_psw_attach, the server's user database is out of reach", fbErr("cannot attach to password database\n", firebirdsql.ISCPswAttach), errored, ""},
+		{"firebird", firebirdReading, "isc_unavailable, unavailable database", fbErr("unavailable database\n", firebirdsql.ISCUnavailable), errored, ""},
+		{"firebird", firebirdReading, "a connection that broke", io.EOF, errored, ""},
+		{"firebird", firebirdReading, "a ping that ran out of time", context.DeadlineExceeded, errored, ""},
+		{"firebird", firebirdReading, "a port nothing listens on", dialRefused(3050), errored, ""},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.module+"/"+tc.name, func(t *testing.T) {
-			if got := tc.reading(tc.err, tc.expired); got != tc.want {
-				t.Errorf("%q read as a refused logon: %v, want %v", tc.err, got, tc.want)
+			warned.Clear()
+			log := captureLog(t)
+
+			if got := outcomeOf(tc.reading(tc.err)); got != tc.want {
+				t.Errorf("%q read as %v, want %v", tc.err, got, tc.want)
+			}
+			switch said := log.String(); {
+			case tc.says == "" && said != "":
+				t.Errorf("the console says %q, want nothing", said)
+			case !strings.Contains(said, tc.says):
+				t.Errorf("the console says %q, want it to hold %q", said, tc.says)
 			}
 		})
+	}
+}
+
+// TestMSSQLHandlerSendsNoLogonWithoutALoginName: the driver takes an empty
+// user name for a request to log on as the Windows account this program runs
+// as. That is neither what was asked for nor anything to send a server.
+func TestMSSQLHandlerSendsNoLogonWithoutALoginName(t *testing.T) {
+	server := &fakeMSSQL{user: "sa", password: "Autumn2026!"}
+	target := startServer(t, server.serve)
+
+	if got := outcomeOf(attempt(t, MSSQLHandler, target, "", "Autumn2026!")); got != refused {
+		t.Errorf("handler returned %v, want %v", got, refused)
+	}
+	if connections, _, _ := server.seen(); connections != 0 {
+		t.Errorf("the server was contacted %d time(s), want none", connections)
+	}
+}
+
+// TestFirebirdHandlerAsksForTheDatabaseItIsGiven: --database names the
+// database to attach to; without it the example database is asked for.
+func TestFirebirdHandlerAsksForTheDatabaseItIsGiven(t *testing.T) {
+	target := &Target{IP: net.IPv4(10, 0, 0, 5), Port: 3050}
+	credential := &Credential{Username: "SYSDBA", Password: "master/key@1"}
+
+	if got, want := firebirdDSN(target, credential), "SYSDBA:master%2Fkey%401@10.0.0.5:3050/employee"; got != want {
+		t.Errorf("DSN = %q, want %q", got, want)
+	}
+	target.SetExtra(TargetDatabaseKey, "/var/lib/firebird/data/crm.fdb")
+	if got, want := firebirdDSN(target, credential), "SYSDBA:master%2Fkey%401@10.0.0.5:3050//var/lib/firebird/data/crm.fdb"; got != want {
+		t.Errorf("DSN = %q, want %q", got, want)
 	}
 }
 

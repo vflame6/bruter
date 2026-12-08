@@ -3,6 +3,7 @@ package modules
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"time"
@@ -58,9 +59,11 @@ func EtcdHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout ti
 		return false, nil
 	case errors.Is(err, rpctypes.ErrAuthNotEnabled):
 		// The server answered, but it has no logins: no credential is valid
-		// here because none is needed. That is the no-auth check's finding to
-		// report, and saying "reachable, not accepted" is what lets it run.
-		return false, nil
+		// here because none is needed, and none was refused either. That is
+		// the no-auth check's finding to report.
+		err := fmt.Errorf("etcd: the server has authentication switched off and asks for no credential (%w)", ErrNothingToTest)
+		warnOnce("etcd-open/"+target.Addr(), "%v: there is none to find on %s", err, target.Addr())
+		return false, err
 	default:
 		// Everything else says nothing about the password: a dead port, a
 		// failed TLS handshake, a timeout, or a member that is overloaded,

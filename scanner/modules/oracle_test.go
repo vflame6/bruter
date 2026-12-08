@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"os/user"
 	"regexp"
 	"slices"
 	"strings"
@@ -29,8 +31,12 @@ func tnsRefusal(code int) []byte {
 	return append(packet, message...)
 }
 
-// tnsAskedFor finds the database a connection request names.
-var tnsAskedFor = regexp.MustCompile(`\((SERVICE_NAME|SID)=([^)]*)\)`)
+// tnsAskedFor finds the database a connection request names, and
+// tnsWholeRequest the end of its connect data.
+var (
+	tnsAskedFor     = regexp.MustCompile(`\((SERVICE_NAME|SID)=([^)]*)\)`)
+	tnsWholeRequest = regexp.MustCompile(`\(USER=[^)]*\)\)\)\)`)
+)
 
 // oracleListener stands in for an Oracle listener. It knows the databases it
 // is given, each written the way a request names it, "SERVICE_NAME=FREEPDB1"
@@ -40,17 +46,27 @@ var tnsAskedFor = regexp.MustCompile(`\((SERVICE_NAME|SID)=([^)]*)\)`)
 // the requests it has had so far.
 func oracleListener(t *testing.T, knows ...string) (*Target, func() []string) {
 	t.Helper()
+	target, requests, _ := oracleListenerKeeping(t, knows...)
+	return target, requests
+}
+
+// oracleListenerKeeping is oracleListener with a third result: the connect
+// data of the last request, as the client sent it.
+func oracleListenerKeeping(t *testing.T, knows ...string) (*Target, func() []string, func() string) {
+	t.Helper()
 
 	var (
 		mu       sync.Mutex
 		requests []string
+		last     string
 	)
 	target := startServer(t, func(conn net.Conn) {
 		// The connect data comes with the request or in a packet of its own,
-		// and ends with the client's description of itself.
+		// and ends with the client's description of itself, which closes
+		// four brackets.
 		var request []byte
 		buf := make([]byte, 4096)
-		for !bytes.Contains(request, []byte("(CID=")) {
+		for !tnsWholeRequest.Match(request) {
 			n, err := conn.Read(buf)
 			if err != nil {
 				return
@@ -64,6 +80,9 @@ func oracleListener(t *testing.T, knows ...string) (*Target, func() []string) {
 		}
 		mu.Lock()
 		requests = append(requests, asked)
+		if _, connectData, found := bytes.Cut(request, []byte("(DESCRIPTION=")); found {
+			last = "(DESCRIPTION=" + string(connectData)
+		}
 		mu.Unlock()
 
 		code := 12514 // the listener knows of no such service
@@ -77,9 +96,36 @@ func oracleListener(t *testing.T, knows ...string) (*Target, func() []string) {
 	})
 
 	return target, func() []string {
-		mu.Lock()
-		defer mu.Unlock()
-		return slices.Clone(requests)
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(requests)
+		}, func() string {
+			mu.Lock()
+			defer mu.Unlock()
+			return last
+		}
+}
+
+// TestOracleHandlerTellsTheServerNothingAboutThisMachine: the driver puts the
+// name of the machine it runs on, of the operating system account and the
+// path of the program into every connection request, and the server writes
+// them to the listener's log and the audit trail. Whoever is tested has no
+// business knowing them.
+func TestOracleHandlerTellsTheServerNothingAboutThisMachine(t *testing.T) {
+	target, _, connectData := oracleListenerKeeping(t, "SERVICE_NAME=XEPDB1")
+	target.SetExtra(TargetDatabaseKey, "XEPDB1")
+
+	_, _ = attempt(t, OracleHandler, target, "system", "oracle")
+
+	sent := connectData()
+	if want := "(CID=(PROGRAM=client)(HOST=localhost)(USER=user))"; !strings.Contains(sent, want) {
+		t.Errorf("connect data = %q, want it to describe the client as %q", sent, want)
+	}
+	if hostname, err := os.Hostname(); err == nil && hostname != "localhost" && strings.Contains(sent, hostname) {
+		t.Errorf("connect data = %q, which names this machine (%s)", sent, hostname)
+	}
+	if account, err := user.Current(); err == nil && account.Username != "user" && strings.Contains(sent, "(USER="+account.Username+")") {
+		t.Errorf("connect data = %q, which names the account this runs as (%s)", sent, account.Username)
 	}
 }
 
@@ -204,8 +250,8 @@ func TestOracleAnswersToALogon(t *testing.T) {
 		{"ORA-01045, the account may not open a session", answer(1045, "ORA-01045: Login denied. User SCOTT does not have CREATE SESSION privilege."), accepted, "scott's password is correct, but the account lacks the CREATE SESSION privilege"},
 		{"ORA-28009, SYS has to connect as SYSDBA", answer(28009, "ORA-28009: connection as SYS should be as SYSDBA or SYSOPER"), accepted, "scott's password is correct, but the account has to connect as SYSDBA"},
 
-		// Given whatever the password.
-		{"ORA-28000, the account is locked", answer(28000, "ORA-28000: The account is locked; login denied."), refused, "account scott is locked"},
+		// Given whatever the password: it has not been tested.
+		{"ORA-28000, the account is locked", answer(28000, "ORA-28000: The account is locked; login denied."), notTested, "account scott is locked"},
 
 		{"ORA-12514, no such service", network.NewOracleError(12514), errored, `knows no database named "FREEPDB1"`},
 		{"ORA-12505, no such SID", network.NewOracleError(12505), errored, `knows no database named "FREEPDB1"`},

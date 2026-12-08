@@ -3,10 +3,12 @@ package modules
 import (
 	"context"
 	"database/sql"
-	"strings"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/vflame6/bruter/logger"
 	"github.com/vflame6/bruter/utils"
 )
 
@@ -29,13 +31,51 @@ func MySQLHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout t
 	db := sql.OpenDB(connector)
 	db.SetConnMaxLifetime(timeout)
 
-	return pingSQL(ctx, db, timeout, mysqlRefused)
+	return pingSQL(ctx, db, timeout, func(err error) (bool, error) {
+		return mysqlVerdict(err, target, credential.Username)
+	})
 }
 
-// mysqlRefused reports whether a failed ping is MySQL turning the credential
-// down, which it does with error 1045, "Access denied for user". It reads the
-// error whether or not the ping's time was up when it came back.
-func mysqlRefused(err error, _ bool) bool {
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "access denied") || strings.Contains(msg, "1045")
+// Errors a MySQL server answers a logon with.
+const (
+	mysqlAccessDenied   = 1045 // wrong user name or password
+	mysqlNoPasswordAuth = 1698 // the account does not log on with a password
+	mysqlMustChangeOld  = 1820 // right password, expired
+	mysqlMustChange     = 1862 // the same, at logon
+	mysqlAccountLocked  = 3118 // right password, account locked
+	mysqlAccountBlocked = 3955 // too many failed logons; whatever the password
+)
+
+// mysqlVerdict turns the error a logon ended in into a handler result. It
+// reads the server's error number: the text changes with version and
+// language, and a number looked for in it turns up in addresses as well.
+//
+// MySQL checks the password before it looks at the state of the account, so
+// a locked or expired account says so to the right password only. Those are
+// reported as the valid credentials they are.
+func mysqlVerdict(err error, target *Target, account string) (bool, error) {
+	var answer *mysql.MySQLError
+	if !errors.As(err, &answer) {
+		return false, err
+	}
+	where := "mysql " + target.Addr()
+
+	switch answer.Number {
+	case mysqlAccessDenied, mysqlNoPasswordAuth:
+		return false, nil
+
+	case mysqlAccountLocked:
+		logger.Successf("%s: %s's password is correct, but the account is locked", where, account)
+		return true, nil
+	case mysqlMustChange, mysqlMustChangeOld:
+		logger.Successf("%s: %s's password is correct but has expired and must be changed", where, account)
+		return true, nil
+
+	case mysqlAccountBlocked:
+		// From here on the server answers every password alike. Said once:
+		// the block may be this run's doing.
+		warnOnce("mysql-blocked/"+target.Addr()+"/"+account, "%s: account %s is blocked for failed logons; the server answers so whatever the password, and its passwords are not tested while that lasts", where, account)
+		return false, fmt.Errorf("mysql: account %s is blocked for failed logons (%w)", account, ErrAccountLocked)
+	}
+	return false, err
 }

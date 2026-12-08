@@ -3,6 +3,7 @@ package modules
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"reflect"
@@ -302,6 +303,9 @@ func TestKerberosEnumClassifiesKDCAnswers(t *testing.T) {
 	}{
 		{name: "preauth required means the account exists", code: errorcode.KDC_ERR_PREAUTH_REQUIRED, wantExists: true},
 		{name: "revoked means the account exists", code: errorcode.KDC_ERR_CLIENT_REVOKED, wantExists: true},
+		// A KDC of MIT's making, Samba's among them, says this of an account
+		// whose password has run out before it asks for pre-authentication.
+		{name: "an expired password means the account exists", code: errorcode.KDC_ERR_KEY_EXPIRED, wantExists: true},
 		{name: "unknown principal means no account", code: errorcode.KDC_ERR_C_PRINCIPAL_UNKNOWN, wantExists: false},
 	}
 
@@ -390,17 +394,41 @@ func TestKerberosHandlerUnknownUserIsNotAnError(t *testing.T) {
 	}
 }
 
-func TestKerberosHandlerLockedAccountIsNotAnError(t *testing.T) {
+// TestKerberosHandlerDoesNotCallALockedAccountsPasswordWrong: the KDC turns a
+// locked or disabled account down before any password is sent. That password
+// was not tested, which is neither a refusal nor a fault of the KDC.
+func TestKerberosHandlerDoesNotCallALockedAccountsPasswordWrong(t *testing.T) {
 	kdc := startFakeKDC(t, krbErrorBytes(t, errorcode.KDC_ERR_CLIENT_REVOKED))
 	target := kdc.target(t)
 
 	ok, err := KerberosHandler(context.Background(), testDialer(t), 5*time.Second, target,
 		&Credential{Username: "alice", Password: "whatever"})
-	if err != nil {
-		t.Fatalf("KerberosHandler: %v", err)
-	}
 	if ok {
 		t.Error("a locked account was reported as valid credentials")
+	}
+	if !errors.Is(err, ErrAccountLocked) {
+		t.Errorf("KerberosHandler returned (%v, %v), want an error that says the account is locked", ok, err)
+	}
+}
+
+// TestKerberosHandlerSaysAnExpiredAccountsPasswordIsUntested: Windows
+// says that a password has expired to the right password only, after
+// pre-authentication. A KDC of MIT's making says it to the first request,
+// before a password is sent: that password was not tested, and no other can
+// be.
+func TestKerberosHandlerSaysAnExpiredAccountsPasswordIsUntested(t *testing.T) {
+	warned.Clear()
+	log := captureLog(t)
+	kdc := startFakeKDC(t, krbErrorBytes(t, errorcode.KDC_ERR_KEY_EXPIRED))
+	target := kdc.target(t)
+
+	ok, err := KerberosHandler(context.Background(), testDialer(t), 5*time.Second, target,
+		&Credential{Username: "alice", Password: "whatever"})
+	if ok || !errors.Is(err, ErrAccountLocked) {
+		t.Errorf("KerberosHandler returned (%v, %v), want an error that says the password was not tested", ok, err)
+	}
+	if !strings.Contains(log.String(), "has expired or must be changed, and the KDC says so before it is sent one") {
+		t.Errorf("the console does not say why: %q", log)
 	}
 }
 
@@ -437,6 +465,26 @@ func TestKerberosHandlerSendsPreAuthOnSecondExchange(t *testing.T) {
 	}
 	if !hasPAEncTimestamp(req2.PAData) {
 		t.Error("the second AS-REQ carried no PA-ENC-TIMESTAMP, so no password was ever submitted")
+	}
+}
+
+// TestKerberosHandlerDoesNotCallAPasswordWrongThatMetALock: the account was
+// in order at the first exchange and locked by the second, which carried the
+// password. The KDC did not look at it.
+func TestKerberosHandlerDoesNotCallAPasswordWrongThatMetALock(t *testing.T) {
+	info2, err := marshalETypeInfo2(23, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	preauthRequired := krbErrorWithPAData(t, errorcode.KDC_ERR_PREAUTH_REQUIRED, types.PADataSequence{
+		{PADataType: patype.PA_ETYPE_INFO2, PADataValue: info2},
+	})
+	kdc := startFakeKDC(t, preauthRequired, krbErrorBytes(t, errorcode.KDC_ERR_CLIENT_REVOKED))
+
+	ok, err := KerberosHandler(context.Background(), testDialer(t), 5*time.Second, kdc.target(t),
+		&Credential{Username: "alice", Password: "Autumn2026"})
+	if ok || !errors.Is(err, ErrAccountLocked) {
+		t.Errorf("KerberosHandler returned (%v, %v), want an error that says the account is locked", ok, err)
 	}
 }
 

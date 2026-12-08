@@ -2,7 +2,10 @@ package modules
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
+	"net"
 	"time"
 
 	"github.com/vflame6/bruter/utils"
@@ -17,7 +20,10 @@ import (
 //	[4]      = len(password) as uint8, so at most 255
 //	[5..260] = password bytes, zero-padded to 256 bytes
 //
-// Server responds with 4 bytes: [0x00, 0x00, 0xCA, 0xFE] = success, anything else = fail.
+// Server responds with 4 bytes: [0x00, 0x00, 0xCA, 0xFE] = success, anything
+// else = fail. A team server may also hang up on a wrong password without a
+// word, so a closed connection is a refusal too. A server that says nothing
+// until the time is up has given no verdict.
 //
 // credential.Username is unused — CS uses only a shared team password.
 func CobaltStrikeHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
@@ -53,6 +59,10 @@ func CobaltStrikeHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, ti
 	// Read 4-byte server response.
 	var resp [4]byte
 	if _, err = io.ReadFull(conn, resp[:]); err != nil {
+		var network net.Error
+		if errors.As(err, &network) && network.Timeout() {
+			return false, fmt.Errorf("cobaltstrike: no answer to the password: %w", err)
+		}
 		return false, nil // closed/short read = wrong password
 	}
 

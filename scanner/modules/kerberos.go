@@ -355,8 +355,16 @@ func KerberosHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeou
 	case errorcode.KDC_ERR_C_PRINCIPAL_UNKNOWN:
 		return false, nil
 	case errorcode.KDC_ERR_CLIENT_REVOKED:
-		logger.Failf("%s: account %s@%s is locked out or disabled, no password was submitted", target.Addr(), user, realm)
-		return false, nil
+		// The KDC says so before it is sent any password.
+		return false, kerberosRevoked(target, user, realm, "no password was submitted")
+	case errorcode.KDC_ERR_KEY_EXPIRED:
+		// Windows says this to the right password only, further down. A KDC
+		// of MIT's making, Samba's and FreeIPA's among them, says it here,
+		// to a request that carries no password: it will look at none for
+		// this account, so none can be tested.
+		warnOnce("kerberos-expired/"+target.Addr()+"/"+user+"@"+realm,
+			"%s: the password of %s@%s has expired or must be changed, and the KDC says so before it is sent one; the account's passwords cannot be tested over Kerberos", target.Addr(), user, realm)
+		return false, fmt.Errorf("kerberos: the KDC turns %s@%s down for an expired password before it is sent one (%w)", user, realm, ErrAccountLocked)
 	case errorcode.KRB_AP_ERR_SKEW:
 		// By far the most common Kerberos failure, and it looks exactly like a
 		// dead host once --max-retries gives up on it.
@@ -391,13 +399,24 @@ func KerberosHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeou
 		logger.Successf("%s: %s@%s password is correct but expired", target.Addr(), user, realm)
 		return true, nil
 	case errorcode.KDC_ERR_CLIENT_REVOKED:
-		logger.Failf("%s: account %s@%s is now locked out or disabled", target.Addr(), user, realm)
-		return false, nil
+		// Locked or disabled since the first exchange: the KDC did not look
+		// at this password either.
+		return false, kerberosRevoked(target, user, realm, "it was not before this attempt")
 	case errorcode.KDC_ERR_C_PRINCIPAL_UNKNOWN:
 		return false, nil
 	default:
 		return false, krbErrorf(attempt.Err)
 	}
+}
+
+// kerberosRevoked is the error of an attempt on an account the KDC has
+// locked out or disabled. It turns such an account down whatever the
+// password, so the password has not been tested. The console is told once
+// for the account.
+func kerberosRevoked(target *Target, user, realm, detail string) error {
+	warnOnce("kerberos-revoked/"+target.Addr()+"/"+user+"@"+realm,
+		"%s: account %s@%s is locked out or disabled (%s); its passwords are not tested while that lasts", target.Addr(), user, realm, detail)
+	return fmt.Errorf("kerberos: account %s@%s is locked out or disabled (%w)", user, realm, ErrAccountLocked)
 }
 
 // KerberosEnumHandler is an implementation of ModuleHandler for Kerberos user
@@ -435,6 +454,11 @@ func KerberosEnumHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, ti
 		return true, nil
 	case errorcode.KDC_ERR_CLIENT_REVOKED:
 		logger.Successf("%s: %s@%s exists but is locked out or disabled", target.Addr(), user, realm)
+		return true, nil
+	case errorcode.KDC_ERR_KEY_EXPIRED:
+		// Not Windows, which asks for pre-authentication first: a KDC of
+		// MIT's making, which says this of an account it has.
+		logger.Successf("%s: %s@%s exists; its password has expired or must be changed", target.Addr(), user, realm)
 		return true, nil
 	case errorcode.KDC_ERR_C_PRINCIPAL_UNKNOWN:
 		return false, nil

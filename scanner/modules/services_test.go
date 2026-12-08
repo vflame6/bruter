@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -44,11 +45,21 @@ type fakePostgres struct {
 	certificate    tls.Certificate
 	// quietAfterLogon accepts the logon and then never answers anything else.
 	quietAfterLogon bool
+	// before is an ErrorResponse sent in place of the request for a
+	// password; after is one sent in place of the verdict on it.
+	before, after string
 
-	mu         sync.Mutex
-	openings   []string // "plain", "ssl request", or what else arrived first
-	lastUser   string
-	lastSecret string
+	mu           sync.Mutex
+	openings     []string // "plain", "ssl request", or what else arrived first
+	lastUser     string
+	lastSecret   string
+	lastDatabase string
+}
+
+// pgFailure is the body of an ErrorResponse as a server sends it at a logon:
+// severity, SQLSTATE, message and the routine that raised it.
+func pgFailure(code, routine, message string) string {
+	return "SFATAL\x00VFATAL\x00C" + code + "\x00M" + message + "\x00R" + routine + "\x00\x00"
 }
 
 var postgresSSLRequest = []byte{0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f}
@@ -105,11 +116,22 @@ func (f *fakePostgres) serve(raw net.Conn) {
 		return
 	}
 	fields := strings.Split(string(params), "\x00")
-	user := ""
+	user, database := "", ""
 	for i := 0; i+1 < len(fields); i += 2 {
-		if fields[i] == "user" {
+		switch fields[i] {
+		case "user":
 			user = fields[i+1]
+		case "database":
+			database = fields[i+1]
 		}
+	}
+	f.mu.Lock()
+	f.lastUser, f.lastDatabase = user, database
+	f.mu.Unlock()
+
+	if f.before != "" {
+		_, _ = conn.Write(pgMessage('E', []byte(f.before)))
+		return
 	}
 
 	// AuthenticationCleartextPassword, then the client's PasswordMessage.
@@ -128,6 +150,10 @@ func (f *fakePostgres) serve(raw net.Conn) {
 	f.lastUser, f.lastSecret = user, password
 	f.mu.Unlock()
 
+	if f.after != "" {
+		_, _ = conn.Write(pgMessage('E', []byte(f.after)))
+		return
+	}
 	if user != f.user || password != f.password {
 		failure := "SFATAL\x00C28P01\x00Mpassword authentication failed for user \"" + user + "\"\x00\x00"
 		_, _ = conn.Write(pgMessage('E', []byte(failure)))
@@ -204,6 +230,116 @@ func TestPostgresHandlerNegotiatesTLSTheWayPostgresDoes(t *testing.T) {
 			}
 			if server.lastUser != "alice" || server.lastSecret != submitted {
 				t.Errorf("server was given %q / %q, want %q / %q", server.lastUser, server.lastSecret, "alice", submitted)
+			}
+		})
+	}
+}
+
+// TestPostgresHandlerReadsTheServersCode: the server says with a code what
+// it made of a logon, in whatever language it is set up to speak. Some
+// refusals come after the password has been found right, and those are the
+// password's finding; others come before anybody looked at it.
+func TestPostgresHandlerReadsTheServersCode(t *testing.T) {
+	cases := []struct {
+		name    string
+		before  string // sent in place of the request for a password
+		after   string // sent in place of the verdict on the password
+		want    bool
+		wantErr string // a fragment of the error, "" for none
+		said    string // a fragment of what the console is told, "" for nothing
+	}{
+		{name: "wrong password", after: pgFailure("28P01", "auth_failed", `password authentication failed for user "alice"`)},
+		{name: "wrong password, in the server's own language", after: pgFailure("28P01", "auth_failed", "Passwort-Authentifizierung für Benutzer »alice« fehlgeschlagen")},
+		// A server that checks the password with LDAP, PAM or RADIUS asks
+		// for it the same way and has another code for a wrong one. The
+		// method's name stays as it is in every language.
+		{name: "wrong password, checked with LDAP", after: pgFailure("28000", "auth_failed", `LDAP authentication failed for user "alice"`)},
+		{name: "wrong password, checked with PAM", after: pgFailure("28000", "auth_failed", `PAM authentication failed for user "alice"`)},
+		{name: "wrong password, checked with RADIUS, in the server's own language", after: pgFailure("28000", "auth_failed", "RADIUS-Authentifizierung für Benutzer »alice« fehlgeschlagen")},
+		// A server that asks for no password, as with "trust" in pg_hba.conf,
+		// lets every role in that it has and turns down the ones it has not.
+		{name: "no such role, where no password is asked", before: pgFailure("28000", "InitializeSessionUserId", `role "alice" does not exist`)},
+
+		// Asked for after the logon has gone through, so the password is right.
+		{name: "right password, role may not log in", after: pgFailure("28000", "InitializeSessionUserId", `role "alice" is not permitted to log in`),
+			want: true, said: "alice's password is correct, but the role is not permitted to log in"},
+		{name: "right password, no such database", after: pgFailure("3D000", "InitPostgres", `database "postgres" does not exist`),
+			want: true, said: `alice's password is correct; the server has no database "postgres" (name one with --database)`},
+		{name: "right password, may not connect to the database", after: pgFailure("42501", "CheckMyDatabase", `permission denied for database "postgres"`),
+			want: true, said: `alice's password is correct, but the role may not connect to the database "postgres"`},
+		{name: "right password, the database takes no connections", after: pgFailure("55000", "CheckMyDatabase", `database "postgres" is not currently accepting connections`),
+			want: true, said: `alice's password is correct, but the database "postgres" takes no connections`},
+		{name: "right password, too many connections for the role", after: pgFailure("53300", "InitializeSessionUserId", `too many connections for role "alice"`),
+			want: true, said: "alice's password is correct, but the server has no connection left for the role or the database"},
+		{name: "right password, the slots left are kept for others", after: pgFailure("53300", "InitPostgres", "remaining connection slots are reserved for roles with the SUPERUSER attribute"),
+			want: true, said: "alice's password is correct, but the server has no connection left for the role or the database"},
+
+		// Said before any password was looked at: no verdict.
+		{name: "the server is full", before: pgFailure("53300", "InitProcess", "sorry, too many clients already"), wantErr: "too many clients already"},
+		{name: "the server is starting up", before: pgFailure("57P03", "ProcessStartupPacket", "the database system is starting up"), wantErr: "the database system is starting up"},
+		{name: "no rule in pg_hba.conf for this client", before: pgFailure("28000", "ClientAuthentication", `no pg_hba.conf entry for host "10.0.0.5", user "alice", database "postgres", no encryption`),
+			wantErr: "no pg_hba.conf entry", said: "turns this client down before it looks at a password"},
+		// A logon that goes by something else than a password: the client's
+		// certificate, its Kerberos ticket, its user name on its own machine.
+		{name: "the client is to show a certificate", before: pgFailure("28000", "auth_failed", `certificate authentication failed for user "alice"`),
+			wantErr: "certificate authentication failed", said: "turns this client down before it looks at a password"},
+		{name: "the line in pg_hba.conf says reject", before: pgFailure("28000", "auth_failed", `pg_hba.conf rejects connection for host "10.0.0.5", user "alice", database "postgres", no encryption`),
+			wantErr: "pg_hba.conf rejects connection", said: "turns this client down before it looks at a password"},
+		// The same code as for a role that does not exist, in words the
+		// module does not know: nothing is concluded from it.
+		{name: "an answer about the role in another language", before: pgFailure("28000", "InitializeSessionUserId", "Rolle »alice« existiert nicht"), wantErr: "existiert nicht"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			isolatePostgresClient(t)
+			warned.Clear()
+			log := captureLog(t)
+			server := &fakePostgres{t: t, user: "alice", password: "secret", before: tc.before, after: tc.after}
+			target := startServer(t, server.serve)
+
+			ok, err := attempt(t, PostgresHandler, target, "alice", "secret")
+			if ok != tc.want {
+				t.Errorf("verdict = %v, want %v (error: %v)", ok, tc.want, err)
+			}
+			switch {
+			case tc.wantErr == "" && err != nil:
+				t.Errorf("unexpected error: %v", err)
+			case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
+				t.Errorf("error = %v, want one containing %q", err, tc.wantErr)
+			}
+			switch said := log.String(); {
+			case tc.said == "" && said != "":
+				t.Errorf("the console is told %q, want nothing", said)
+			case !strings.Contains(said, tc.said):
+				t.Errorf("the console is told %q, want it to hold %q", said, tc.said)
+			}
+		})
+	}
+}
+
+// TestPostgresHandlerLogsOnToTheDatabaseItIsGiven: the logon names a
+// database, and a role may be allowed into one and not into another.
+func TestPostgresHandlerLogsOnToTheDatabaseItIsGiven(t *testing.T) {
+	for _, tc := range []struct{ name, option, want string }{
+		{"the one every server has, by default", "", "postgres"},
+		{"the one named with --database", `shop "eu" 2026`, `shop "eu" 2026`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolatePostgresClient(t)
+			server := &fakePostgres{t: t, user: "alice", password: "secret"}
+			target := startServer(t, server.serve)
+			if tc.option != "" {
+				target.SetExtra(TargetDatabaseKey, tc.option)
+			}
+
+			if ok, err := attempt(t, PostgresHandler, target, "alice", "secret"); !ok || err != nil {
+				t.Fatalf("handler returned (%v, %v), want (true, nil)", ok, err)
+			}
+			server.mu.Lock()
+			defer server.mu.Unlock()
+			if server.lastDatabase != tc.want {
+				t.Errorf("the logon was to database %q, want %q", server.lastDatabase, tc.want)
 			}
 		})
 	}
@@ -453,6 +589,70 @@ func fakeLDAPCounting(resultCode byte, binds *atomic.Int32) func(net.Conn) {
 			// BindResponse [APPLICATION 1] { resultCode, matchedDN "", diagnosticMessage "" }
 			_, _ = conn.Write([]byte{0x30, 0x0c, 0x02, 0x01, body[2], 0x61, 0x07, 0x0a, 0x01, resultCode, 0x04, 0x00, 0x04, 0x00})
 		}
+	}
+}
+
+// fakeLDAPSaying answers every simple bind with invalidCredentials and the
+// given diagnostic message, the way Active Directory explains itself.
+func fakeLDAPSaying(diagnostic string) func(net.Conn) {
+	return func(conn net.Conn) {
+		request := make([]byte, 512)
+		if n, err := conn.Read(request); err != nil || n < 5 || request[0] != 0x30 {
+			return
+		}
+		// BindResponse [APPLICATION 1] { resultCode 49, matchedDN "", diagnosticMessage }
+		response := append([]byte{0x0a, 0x01, 49, 0x04, 0x00, 0x04, byte(len(diagnostic))}, diagnostic...)
+		message := append([]byte{0x02, 0x01, request[4], 0x61, byte(len(response))}, response...)
+		_, _ = conn.Write(append([]byte{0x30, byte(len(message))}, message...))
+		_, _ = io.Copy(io.Discard, conn)
+	}
+}
+
+// TestLDAPHandlerReadsWhatActiveDirectorySaysOfTheAccount: a domain
+// controller turns every failed bind down as invalidCredentials and says in
+// the message which of its reasons it was. All but two of them are given for
+// the right password only, and a locked account gets its own whatever the
+// password.
+func TestLDAPHandlerReadsWhatActiveDirectorySaysOfTheAccount(t *testing.T) {
+	said := func(data string) string {
+		return "80090308: LdapErr: DSID-0C090447, comment: AcceptSecurityContext error, data " + data + ", v3839\x00"
+	}
+	cases := []struct {
+		name       string
+		diagnostic string
+		want       outcome
+		says       string
+	}{
+		{"52e, wrong password", said("52e"), refused, ""},
+		{"525, no such user", said("525"), refused, ""},
+		{"532, the password has expired", said("532"), accepted, "password is correct but has expired or must be changed"},
+		{"773, the password must be changed", said("773"), accepted, "password is correct but has expired or must be changed"},
+		{"530, not at this hour", said("530"), accepted, "password is correct, but the account may not log on here"},
+		{"531, not from this workstation", said("531"), accepted, "password is correct, but the account may not log on here"},
+		{"533, the account is disabled", said("533"), accepted, "password is correct, but the account is disabled or has expired"},
+		{"701, the account has expired", said("701"), accepted, "password is correct, but the account is disabled or has expired"},
+		{"775, the account is locked out", said("775"), notTested, "is locked out"},
+		// Another server's words, or none: a refusal like any other.
+		{"a directory that gives no reason", "", refused, ""},
+		{"a reason in other words", "Invalid credentials for cn=alice", refused, ""},
+		{"a number that is no reason of a domain controller", "error 533 in module 7", refused, ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			log := captureLog(t)
+			target := startServer(t, fakeLDAPSaying(tc.diagnostic))
+
+			if got := outcomeOf(attempt(t, LDAPHandler, target, "alice@corp.local", "secret")); got != tc.want {
+				t.Errorf("read as %v, want %v", got, tc.want)
+			}
+			switch said := log.String(); {
+			case tc.says == "" && said != "":
+				t.Errorf("the console says %q, want nothing", said)
+			case !strings.Contains(said, tc.says):
+				t.Errorf("the console says %q, want it to hold %q", said, tc.says)
+			}
+		})
 	}
 }
 
@@ -851,9 +1051,10 @@ func TestEtcdHandlerSeparatesARefusalFromATroubledServer(t *testing.T) {
 	}{
 		{"valid password", nil, "Autumn2026!", true, false},
 		{"wrong password", nil, "Winter2026!", false, false},
-		// No logins exist, so none is valid; the no-auth check reports the
-		// open server, and it only runs for a target that counts as reachable.
-		{"authentication not enabled", rpctypes.ErrGRPCAuthNotEnabled, "x", false, false},
+		// No logins exist, so none is valid and none refused: there is
+		// nothing to test, which is what has the scanner leave the list and
+		// go on to the no-auth check.
+		{"authentication not enabled", rpctypes.ErrGRPCAuthNotEnabled, "x", false, true},
 		{"request timed out inside the cluster", rpctypes.ErrGRPCTimeout, "x", false, true},
 		{"server stopping", rpctypes.ErrGRPCStopped, "x", false, true},
 		{"no leader", rpctypes.ErrGRPCNoLeader, "x", false, true},
@@ -867,6 +1068,25 @@ func TestEtcdHandlerSeparatesARefusalFromATroubledServer(t *testing.T) {
 			if ok != tc.want || (err != nil) != tc.wantErr {
 				t.Errorf("handler returned (%v, %v), want (%v, error: %v)", ok, err, tc.want, tc.wantErr)
 			}
+			if open := tc.answer == rpctypes.ErrGRPCAuthNotEnabled; errors.Is(err, ErrNothingToTest) != open {
+				t.Errorf("the error says that there is nothing to test: %v, want %v (%v)", !open, open, err)
+			}
 		})
+	}
+}
+
+// TestEtcdHandlerSaysOnceThatAuthenticationIsOff: the error alone shows in
+// debug mode only, and a run that found nothing would read as "nothing to
+// find" on a store that is open to whoever connects.
+func TestEtcdHandlerSaysOnceThatAuthenticationIsOff(t *testing.T) {
+	warned.Clear()
+	log := captureLog(t)
+	target := startFakeEtcd(t, &fakeEtcdAuth{answer: rpctypes.ErrGRPCAuthNotEnabled})
+
+	for range 2 {
+		_, _ = attempt(t, EtcdHandler, target, "root", "x")
+	}
+	if got := strings.Count(log.String(), "etcd: the server has authentication switched off and asks for no credential"); got != 1 {
+		t.Errorf("the console says so %d time(s), want once: %q", got, log)
 	}
 }

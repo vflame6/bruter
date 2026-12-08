@@ -3,8 +3,10 @@ package modules
 import (
 	"bufio"
 	"crypto/md5"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net"
 	"regexp"
@@ -232,6 +234,94 @@ func digestResponse(username, realm, password, method, uri, nonce, nc, cnonce st
 	return hexMD5(ha1 + ":" + nonce + ":" + nc + ":" + cnonce + ":auth:" + ha2)
 }
 
+// digestReference works a Digest response out from its definition, for any
+// of the algorithms and protections (RFC 7616, 3.4): the tests' own
+// arithmetic, apart from the code under test.
+func digestReference(hash func(string) string, session bool, qop, username, realm, password, method, uri, nonce, nc, cnonce string) string {
+	ha1 := hash(username + ":" + realm + ":" + password)
+	if session {
+		ha1 = hash(ha1 + ":" + nonce + ":" + cnonce)
+	}
+	ha2 := hash(method + ":" + uri)
+	if qop == "auth-int" {
+		ha2 = hash(method + ":" + uri + ":" + hash(""))
+	}
+	if qop == "" {
+		return hash(ha1 + ":" + nonce + ":" + ha2)
+	}
+	return hash(ha1 + ":" + nonce + ":" + nc + ":" + cnonce + ":" + qop + ":" + ha2)
+}
+
+func hexSHA256(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// TestDigestReferenceReproducesTheExampleInRFC7616: section 3.9.1 works a
+// SHA-256 response out in full.
+func TestDigestReferenceReproducesTheExampleInRFC7616(t *testing.T) {
+	got := digestReference(hexSHA256, false, "auth", "Mufasa", "http-auth@example.org", "Circle of Life", "GET", "/dir/index.html",
+		"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v", "00000001", "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ")
+	if want := "753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1"; got != want {
+		t.Errorf("response = %s, want %s", got, want)
+	}
+}
+
+// TestDigestAnswersInTheAlgorithmAndProtectionTheServerAsksFor: a server that
+// names an algorithm, or offers integrity protection alone, checks the answer
+// in that form and no other. Answered in MD5 with qop=auth regardless, it
+// turns the right password down like any wrong one.
+func TestDigestAnswersInTheAlgorithmAndProtectionTheServerAsksFor(t *testing.T) {
+	cases := []struct {
+		name      string
+		challenge string
+		hash      func(string) string
+		session   bool
+		qop       string
+		want      string // what follows the response in the answer, the client nonce apart
+	}{
+		{"MD5 unnamed, no qop", `Digest realm="cam", nonce="n1"`, hexMD5, false, "", ``},
+		{"auth-int the only protection", `Digest realm="cam", nonce="n1", qop="auth-int"`, hexMD5, false, "auth-int", `, qop=auth-int, nc=00000001, cnonce="<cnonce>"`},
+		{"auth among the protections", `Digest realm="cam", nonce="n1", qop="auth-int, auth"`, hexMD5, false, "auth", `, qop=auth, nc=00000001, cnonce="<cnonce>"`},
+		{"SHA-256", `Digest realm="cam", nonce="n1", algorithm=SHA-256`, hexSHA256, false, "", `, algorithm=SHA-256`},
+		{"SHA-256 with qop", `Digest realm="cam", nonce="n1", algorithm=SHA-256, qop="auth"`, hexSHA256, false, "auth", `, qop=auth, nc=00000001, cnonce="<cnonce>", algorithm=SHA-256`},
+		{"MD5-sess", `Digest realm="cam", nonce="n1", algorithm=MD5-sess, qop="auth"`, hexMD5, true, "auth", `, qop=auth, nc=00000001, cnonce="<cnonce>", algorithm=MD5-sess`},
+		{"the algorithm in another case", `Digest realm="cam", nonce="n1", algorithm=sha-256`, hexSHA256, false, "", `, algorithm=sha-256`},
+	}
+
+	form := regexp.MustCompile(`^Digest username="alice", realm="cam", nonce="n1", uri="rtsp://cam/live", response="([0-9a-f]+)"(.*)$`)
+	clientNonce := regexp.MustCompile(`cnonce="([0-9a-f]{8})"`)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			answer, err := parseDigestChallenge(tc.challenge).authorization("alice", "secret", "DESCRIBE", "rtsp://cam/live")
+			if err != nil {
+				t.Fatalf("authorization: %v", err)
+			}
+			parts := form.FindStringSubmatch(answer)
+			if parts == nil {
+				t.Fatalf("answer = %s, want the form %s", answer, form)
+			}
+			cnonce := ""
+			if found := clientNonce.FindStringSubmatch(parts[2]); found != nil {
+				cnonce = found[1]
+			}
+			if got := clientNonce.ReplaceAllString(parts[2], `cnonce="<cnonce>"`); got != tc.want {
+				t.Errorf("after the response the answer has %q, want %q", got, tc.want)
+			}
+			if want := digestReference(tc.hash, tc.session, tc.qop, "alice", "cam", "secret", "DESCRIBE", "rtsp://cam/live", "n1", "00000001", cnonce); parts[1] != want {
+				t.Errorf("response = %s, want %s", parts[1], want)
+			}
+		})
+	}
+
+	t.Run("an algorithm the module does not have", func(t *testing.T) {
+		_, err := parseDigestChallenge(`Digest realm="cam", nonce="n1", algorithm=SHA-512-256`).authorization("alice", "secret", "DESCRIBE", "rtsp://cam/live")
+		if !errors.Is(err, ErrNothingToTest) || !strings.Contains(err.Error(), "SHA-512-256") {
+			t.Errorf("authorization returned %v, want an error that names the algorithm and says there is nothing to test", err)
+		}
+	})
+}
+
 // TestDigestReferenceReproducesTheExampleInRFC2617 keeps the tests' own
 // arithmetic honest: section 3.5 of the RFC works one response out in full.
 func TestDigestReferenceReproducesTheExampleInRFC2617(t *testing.T) {
@@ -267,27 +357,54 @@ func TestSIPHandlerRegistersAndAnswersTheDigestChallenge(t *testing.T) {
 		t.Fatalf("no Call-ID of the form <digits>@127.0.0.1 in %q", got[0][0])
 	}
 
+	// What RFC 3261, 8.1.1 asks of every request is there: Max-Forwards, a
+	// tag on From, a branch on Via, and in Via the client's own end of the
+	// connection (18.1.1). There is no Contact: the request registers
+	// nothing.
 	opening := "REGISTER sip:127.0.0.1 SIP/2.0\r\n" +
-		"Via: SIP/2.0/TCP 127.0.0.1\r\n" +
-		"From: <sip:alice@127.0.0.1>\r\n" +
+		"Via: SIP/2.0/TCP <client>;branch=<branch>;rport\r\n" +
+		"Max-Forwards: 70\r\n" +
+		"From: <sip:alice@127.0.0.1>;tag=<tag>\r\n" +
 		"To: <sip:alice@127.0.0.1>\r\n" +
 		"Call-ID: " + callID[1] + "@127.0.0.1\r\n"
 	// The response is MD5(MD5("alice:asterisk:secret"):abc123:MD5("REGISTER:sip:127.0.0.1")),
 	// the form of RFC 2617, 3.2.2.1 without qop, worked out outside this
 	// program.
-	//
-	// Pinned as-is: the requests lack what RFC 3261, 8.1.1 makes mandatory
-	// (a Max-Forwards header, a tag on From, a branch on Via), and Via names
-	// the registrar's address where the client's own belongs (18.1.1).
-	server.expect(t, []string{
+	want := []string{
 		opening +
 			"CSeq: 1 REGISTER\r\n" +
 			"Content-Length: 0\r\n\r\n",
 		opening +
 			"CSeq: 2 REGISTER\r\n" +
-			`Authorization: Digest username="alice", realm="asterisk", nonce="abc123", uri="sip:127.0.0.1", response="92d2053e7340f89f803390fc0dfaa127"` + "\r\n" +
+			`Authorization: Digest username="alice", realm="asterisk", nonce="abc123", uri="sip:127.0.0.1", response="92d2053e7340f89f803390fc0dfaa127", algorithm=MD5` + "\r\n" +
 			"Content-Length: 0\r\n\r\n",
-	})
+	}
+	if sent := []string{sipWithoutTheRandom(got[0][0]), sipWithoutTheRandom(got[0][1])}; !slices.Equal(sent, want) {
+		t.Errorf("the registrar was sent\n%s\nwant\n%s", quoteRequests(sent), quoteRequests(want))
+	}
+
+	// One dialog, two transactions: the tag stays, the branch does not.
+	tags, branches := sipTag.FindAllString(got[0][0]+got[0][1], -1), sipBranch.FindAllString(got[0][0]+got[0][1], -1)
+	if len(tags) != 2 || tags[0] != tags[1] {
+		t.Errorf("From tags = %q, want the same one on both requests", tags)
+	}
+	if len(branches) != 2 || branches[0] == branches[1] {
+		t.Errorf("Via branches = %q, want one of its own for each request", branches)
+	}
+}
+
+// What a REGISTER carries that is drawn at random or depends on the
+// connection, and sipWithoutTheRandom to compare requests without it.
+var (
+	sipClient = regexp.MustCompile(`(Via: SIP/2\.0/[A-Z]+) 127\.0\.0\.1:[0-9]+;`)
+	sipBranch = regexp.MustCompile(`branch=z9hG4bK[0-9a-f]{8}`)
+	sipTag    = regexp.MustCompile(`tag=[0-9a-f]{8}`)
+)
+
+func sipWithoutTheRandom(request string) string {
+	request = sipClient.ReplaceAllString(request, "$1 <client>;")
+	request = sipBranch.ReplaceAllString(request, "branch=<branch>")
+	return sipTag.ReplaceAllString(request, "tag=<tag>")
 }
 
 func TestSIPHandlerReadsTheRegistrarsVerdict(t *testing.T) {
@@ -306,10 +423,8 @@ func TestSIPHandlerReadsTheRegistrarsVerdict(t *testing.T) {
 		wantErr   string
 		registers int // REGISTERs the exchange takes
 	}{
-		// The first REGISTER carries no credential.
-		// A registrar that takes the registration without asking for a
-		// credential would take it with any: there is none to find.
-		{"no authentication asked for", []string{accepted}, false, "sip: the registrar asks for no credential, so there is none to find", 1},
+		// The first REGISTER carries no credential. A registrar that takes
+		// it without one has its own test below.
 		{"forbidden before any challenge", []string{messageHead("SIP/2.0 403 Forbidden", "Content-Length: 0")}, false, "", 1},
 		{"no such user", []string{messageHead("SIP/2.0 404 Not Found", "Content-Length: 0")}, false, "", 1},
 		{"refused without a challenge", []string{messageHead("SIP/2.0 401 Unauthorized", "Content-Length: 0")}, false, noChallenge, 1},
@@ -319,9 +434,8 @@ func TestSIPHandlerReadsTheRegistrarsVerdict(t *testing.T) {
 		{"another protocol", []string{notSIP}, false, `sip: not a SIP response: "HTTP/1.1 400 Bad Request"`, 1},
 		{"another service's banner", []string{"SSH-2.0-OpenSSH_9.6\r\n"}, false, `sip: not a SIP response: "SSH-2.0-OpenSSH_9.6"`, 1},
 		{"hung up on", nil, false, "EOF", 1},
-		// 200, 403 and 404 settle the attempt at the status line; a challenge
+		// 403 and 404 settle the attempt at the status line; a challenge
 		// counts only once its headers have ended.
-		{"no authentication asked for, cut off after the status line", []string{"SIP/2.0 200 OK\r\n"}, false, "sip: the registrar asks for no credential, so there is none to find", 1},
 		{"forbidden and cut off after the status line", []string{"SIP/2.0 403 Forbidden\r\n"}, false, "", 1},
 		{"no such user and cut off after the status line", []string{"SIP/2.0 404 Not Found\r\n"}, false, "", 1},
 		{"cut off inside the challenge", []string{"SIP/2.0 401 Unauthorized\r\n" + asteriskChallenge + "\r\n"}, false, "EOF", 1},
@@ -368,6 +482,147 @@ func TestSIPHandlerReadsTheRegistrarsVerdict(t *testing.T) {
 	}
 }
 
+// sipFrom is the user a REGISTER is for, as its From header names it.
+var sipFrom = regexp.MustCompile(`\r\nFrom: <sip:([^@>]*)@`)
+
+// TestSIPHandlerTellsAnOpenRegistrarFromAUserWithoutASecret: a registrar that
+// answers the first REGISTER, the one without a credential, with 200 has
+// asked this user for none. Whether it asks anybody shows in a REGISTER for a
+// user made up on the spot. One that takes that as well has no credential to
+// find. One that does not has a user without a secret, which is a finding:
+// the user registers whatever password is on trial.
+func TestSIPHandlerTellsAnOpenRegistrarFromAUserWithoutASecret(t *testing.T) {
+	challenge := messageHead("SIP/2.0 401 Unauthorized", asteriskChallenge, "Content-Length: 0")
+	accepted := messageHead("SIP/2.0 200 OK", "Content-Length: 0")
+	const open = "sip: the registrar asks nobody for a credential (nothing to test)"
+
+	cases := []struct {
+		name    string
+		first   []string // the registrar's answer to alice
+		madeUp  []string // and to the user that was made up
+		want    bool
+		wantErr string
+	}{
+		{"anybody registers", []string{accepted}, []string{accepted}, false, open},
+		{"anybody registers, answers cut off after the status line", []string{"SIP/2.0 200 OK\r\n"}, []string{"SIP/2.0 200 OK\r\n"}, false, open},
+		{"the made-up user is challenged", []string{accepted}, []string{challenge}, true, ""},
+		{"the made-up user is challenged as by a proxy", []string{accepted}, []string{messageHead("SIP/2.0 407 Proxy Authentication Required", `Proxy-Authenticate: Digest realm="asterisk", nonce="abc123"`)}, true, ""},
+		{"the made-up user is not known", []string{accepted}, []string{messageHead("SIP/2.0 404 Not Found", "Content-Length: 0")}, true, ""},
+		{"the made-up user is forbidden", []string{accepted}, []string{messageHead("SIP/2.0 403 Forbidden", "Content-Length: 0")}, true, ""},
+		// Without an answer about the made-up user nothing is known of alice.
+		{"no answer about the made-up user", []string{accepted}, nil, false, "EOF"},
+		{"a server error about the made-up user", []string{accepted}, []string{messageHead("SIP/2.0 503 Service Unavailable", "Content-Length: 0")}, false, "sip: unexpected answer to REGISTER: SIP/2.0 503 Service Unavailable"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			warned.Clear()
+			log := captureLog(t)
+			server := startTextServer(t, tc.first, tc.madeUp)
+
+			ok, err := attempt(t, SIPHandler, server.target, "alice", "secret")
+			checkOutcome(t, ok, err, tc.want, tc.wantErr)
+			if tc.wantErr == open && !errors.Is(err, ErrNothingToTest) {
+				t.Errorf("the error does not say that there is nothing to test: %v", err)
+			}
+
+			got := server.seen(2)
+			if len(got) != 2 || len(got[0]) != 1 || len(got[1]) != 1 {
+				t.Fatalf("the registrar saw %q, want two connections carrying one REGISTER each", got)
+			}
+			for i, register := range []string{got[0][0], got[1][0]} {
+				if headerLine(register, "Authorization") != "" {
+					t.Errorf("REGISTER %d carries a credential: %q", i+1, register)
+				}
+			}
+			first, second := sipFrom.FindStringSubmatch(got[0][0]), sipFrom.FindStringSubmatch(got[1][0])
+			if first == nil || second == nil || first[1] != "alice" || second[1] == "alice" || len(second[1]) < 8 {
+				t.Errorf("the REGISTERs are from %q and %q, want alice and then a name made up for the purpose", first, second)
+			}
+
+			said := log.String()
+			if tc.wantErr == open && strings.Count(said, "the registrar asks nobody for a credential") != 1 {
+				t.Errorf("the console does not say once that the registrar is open: %q", said)
+			}
+			if tc.want && strings.Count(said, "alice registers without a credential") != 1 {
+				t.Errorf("the console does not say once what the hit is worth: %q", said)
+			}
+			if !tc.want && tc.wantErr != open && said != "" {
+				t.Errorf("the console says %q about an attempt that settled nothing", said)
+			}
+		})
+	}
+}
+
+// TestSIPHandlerReportsAUserWithoutASecretOnce: one finding says that the
+// user needs no secret; one for every password of the list says it a
+// thousand times over, each time with a password that is not the user's.
+func TestSIPHandlerReportsAUserWithoutASecretOnce(t *testing.T) {
+	log := captureLog(t)
+	server := startTextServer(t,
+		[]string{messageHead("SIP/2.0 200 OK", "Content-Length: 0")},
+		[]string{messageHead("SIP/2.0 401 Unauthorized", asteriskChallenge, "Content-Length: 0")},
+	)
+
+	ok, err := attempt(t, SIPHandler, server.target, "alice", "secret")
+	checkOutcome(t, ok, err, true, "")
+	ok, err = attempt(t, SIPHandler, server.target, "alice", "another")
+	checkOutcome(t, ok, err, false, "")
+
+	// The second password was not put to the registrar: there was nothing
+	// to ask it.
+	if got := server.seen(2); len(got) != 2 {
+		t.Errorf("the registrar saw %d connection(s), want the two of the first attempt: %q", len(got), got)
+	}
+	if got := strings.Count(log.String(), "alice registers without a credential"); got != 1 {
+		t.Errorf("the console says so %d time(s), want once: %q", got, log)
+	}
+}
+
+// TestSIPNoAuthHandlerRegistersAMadeUpUserWithoutACredential: the check
+// reports a registrar that takes a REGISTER from anybody. It asks for a user
+// nobody has set up, so that the answer is the registrar's and not one
+// account's.
+func TestSIPNoAuthHandlerRegistersAMadeUpUserWithoutACredential(t *testing.T) {
+	cases := []struct {
+		name    string
+		replies []string
+		want    bool
+		wantErr string
+	}{
+		{"registered", []string{messageHead("SIP/2.0 200 OK", "Content-Length: 0")}, true, ""},
+		{"registered, after a provisional response", []string{messageHead("SIP/2.0 100 Trying", "Content-Length: 0") + messageHead("SIP/2.0 200 OK", "Content-Length: 0")}, true, ""},
+		{"challenged", []string{messageHead("SIP/2.0 401 Unauthorized", asteriskChallenge, "Content-Length: 0")}, false, ""},
+		{"challenged as by a proxy", []string{messageHead("SIP/2.0 407 Proxy Authentication Required", `Proxy-Authenticate: Digest realm="asterisk", nonce="abc123"`)}, false, ""},
+		{"forbidden", []string{messageHead("SIP/2.0 403 Forbidden", "Content-Length: 0")}, false, ""},
+		{"no such user", []string{messageHead("SIP/2.0 404 Not Found", "Content-Length: 0")}, false, ""},
+		{"server error", []string{messageHead("SIP/2.0 503 Service Unavailable", "Content-Length: 0")}, false, "sip: unexpected answer to REGISTER: SIP/2.0 503 Service Unavailable"},
+		{"another protocol", []string{messageHead("HTTP/1.1 400 Bad Request", "Connection: close")}, false, `sip: not a SIP response: "HTTP/1.1 400 Bad Request"`},
+		{"hung up on", nil, false, "EOF"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := startTextServer(t, tc.replies)
+
+			ok, err := attempt(t, SIPNoAuthHandler, server.target, "", "")
+			checkOutcome(t, ok, err, tc.want, tc.wantErr)
+
+			got := server.seen(1)
+			if len(got) != 1 || len(got[0]) != 1 {
+				t.Fatalf("the registrar saw %q, want one connection carrying one REGISTER", got)
+			}
+			register := got[0][0]
+			if headerLine(register, "Authorization") != "" {
+				t.Errorf("the REGISTER carries a credential: %q", register)
+			}
+			if from := sipFrom.FindStringSubmatch(register); from == nil || len(from[1]) < 8 {
+				t.Errorf("the REGISTER is from %q, want a name made up for the purpose", from)
+			}
+		})
+	}
+}
+
 // TestSIPHandlerTakesRealmAndNonceFromTheChallenge: realm and nonce are found
 // by name among the parameters of the Digest challenge, however it is laid
 // out.
@@ -387,8 +642,14 @@ func TestSIPHandlerTakesRealmAndNonceFromTheChallenge(t *testing.T) {
 		{"a comma inside the realm", []string{`WWW-Authenticate: Digest realm="Example, Inc.", nonce="abc123"`}, "Example, Inc.", "abc123", ""},
 		{"values without quotes", []string{`WWW-Authenticate: Digest realm=asterisk, nonce=abc123`}, "asterisk", "abc123", ""},
 		{"no realm", []string{`WWW-Authenticate: Digest nonce="abc123"`}, "", "abc123", ""},
-		{"the last of two challenges", []string{
+		// A registrar may send a challenge for each algorithm it takes, the
+		// one it would rather have first (RFC 7616, 3.7).
+		{"the first of two challenges", []string{
 			`WWW-Authenticate: Digest realm="first", nonce="one"`,
+			`WWW-Authenticate: Digest realm="second", nonce="two"`,
+		}, "first", "one", ""},
+		{"the first of two challenges that can be answered", []string{
+			`WWW-Authenticate: Digest algorithm=SHA-512-256, realm="first", nonce="one"`,
 			`WWW-Authenticate: Digest realm="second", nonce="two"`,
 		}, "second", "two", ""},
 		// RFC 3261 (7.3.1 and the grammar in 25.1) allows spaces around the
@@ -399,7 +660,7 @@ func TestSIPHandlerTakesRealmAndNonceFromTheChallenge(t *testing.T) {
 		// Letters that change length when their case is folded: the header is
 		// searched by name, and what is found has to be cut out of the text
 		// as it was sent.
-		{"a value that grows in lower case", []string{`WWW-Authenticate: Digest algorithm="ȺȺȺȺȺȺȺȺȺȺȺȺ", realm="a", nonce="b"`}, "a", "b", ""},
+		{"a value that grows in lower case", []string{`WWW-Authenticate: Digest opaque="ȺȺȺȺȺȺȺȺȺȺȺȺ", realm="a", nonce="b"`}, "a", "b", ""},
 		{"a challenge that cannot be answered", []string{`WWW-Authenticate: Digest realm="asterisk"`}, "", "", noChallenge},
 	}
 
@@ -425,6 +686,13 @@ func TestSIPHandlerTakesRealmAndNonceFromTheChallenge(t *testing.T) {
 
 			want := `Authorization: Digest username="alice", realm="` + tc.realm + `", nonce="` + tc.nonce + `", uri="sip:127.0.0.1", response="` +
 				digestResponse("alice", tc.realm, "secret", "REGISTER", "sip:127.0.0.1", tc.nonce, "", "") + `"`
+			// A named algorithm is named back, and an opaque value returned.
+			if strings.Contains(tc.challenge[0], "algorithm=MD5") {
+				want += ", algorithm=MD5"
+			}
+			if strings.Contains(tc.challenge[0], `opaque="ȺȺȺȺȺȺȺȺȺȺȺȺ"`) {
+				want += `, opaque="ȺȺȺȺȺȺȺȺȺȺȺȺ"`
+			}
 			if authorization := headerLine(got[0][1], "Authorization"); authorization != want {
 				t.Errorf("the challenge was answered with\n  %s\nwant\n  %s", authorization, want)
 			}
@@ -455,7 +723,7 @@ func TestSIPHandlerAnswersWithQopWhenTheRegistrarOffersIt(t *testing.T) {
 	// The client nonce is drawn at random, so the response is checked against
 	// the one that came with it.
 	form := regexp.MustCompile(`^Authorization: Digest username="alice", realm="asterisk", nonce="1796675721/e820b6a3", uri="sip:127\.0\.0\.1", ` +
-		`response="([0-9a-f]{32})", qop=auth, nc=00000001, cnonce="([0-9a-f]{8})", opaque="0a8fe1fb0498bdb0"$`)
+		`response="([0-9a-f]{32})", qop=auth, nc=00000001, cnonce="([0-9a-f]{8})", algorithm=MD5, opaque="0a8fe1fb0498bdb0"$`)
 	parts := form.FindStringSubmatch(authorization)
 	if parts == nil {
 		t.Fatalf("the challenge was answered with\n  %s\nwant the form\n  %s", authorization, form)
@@ -478,10 +746,9 @@ func TestSIPHandlerUsesTLSForAnEncryptedTarget(t *testing.T) {
 	if len(got) != 1 || len(got[0]) != 2 {
 		t.Fatalf("inside TLS the registrar saw %q, want one connection carrying two REGISTERs", got)
 	}
-	// Pinned as-is: Via names TCP as the transport on a TLS connection too,
-	// where RFC 3261 (8.1.1.7, and the grammar in 25.1) has "TLS".
+	// Via names the transport of the connection (RFC 3261, 8.1.1.7).
 	for i, register := range got[0] {
-		if want := "Via: SIP/2.0/TCP 127.0.0.1"; headerLine(register, "Via") != want {
+		if want := "Via: SIP/2.0/TLS <client>;branch=<branch>;rport"; sipWithoutTheRandom(headerLine(register, "Via")) != want {
 			t.Errorf("REGISTER %d has %q, want %q", i+1, headerLine(register, "Via"), want)
 		}
 	}
@@ -740,16 +1007,10 @@ func TestRTSPHandlerAnswersADigestChallenge(t *testing.T) {
 		{"qop", []string{cameraChallenge + `, qop="auth"`}, "IP Camera", "abc123", true, ""},
 		{"qop with a choice", []string{cameraChallenge + `, qop="auth,auth-int"`}, "IP Camera", "abc123", true, ""},
 		{"qop and opaque", []string{cameraChallenge + `, opaque="5ccc069c", qop="auth"`}, "IP Camera", "abc123", true, "5ccc069c"},
-		// Pinned as-is: a server that offers auth-int alone is answered with
-		// qop=auth, which it did not offer (RFC 2617, 3.2.2).
-		{"qop of auth-int alone", []string{cameraChallenge + `, qop="auth-int"`}, "IP Camera", "abc123", true, ""},
 		// The realm is a quoted-string (RFC 2617, 1.2), and those may hold
 		// commas and escaped quotes.
 		{"a comma inside the realm", []string{`WWW-Authenticate: Digest realm="Lobby, east", nonce="abc123"`}, "Lobby, east", "abc123", false, ""},
 		{"an equals sign inside the nonce", []string{`WWW-Authenticate: Digest realm="IP Camera", nonce="YWJjMTIz=="`}, "IP Camera", "YWJjMTIz==", false, ""},
-		// Pinned as-is: the answer is MD5 whatever algorithm the challenge
-		// names, and does not say so (RFC 7616, 3.4).
-		{"another algorithm asked for", []string{cameraChallenge + `, algorithm=SHA-256`}, "IP Camera", "abc123", false, ""},
 	}
 
 	for _, tc := range cases {
@@ -868,7 +1129,7 @@ func TestRTSPNoAuthHandlerAsksForEachKnownPathWithoutACredential(t *testing.T) {
 // tried on a path that asks for one.
 func TestRTSPHandlerDoesNotTakeAnOpenStreamForACredential(t *testing.T) {
 	open := rtspReply("200 OK", "Content-Type: application/sdp", "Content-Length: 0")
-	const wantErr = "rtsp: every stream path that answers is served without a credential, so there is none to find; --vulns reports a server like this"
+	const wantErr = "rtsp: every stream path that answers is served without a credential, so there is none to find (nothing to test)"
 
 	t.Run("every path is open", func(t *testing.T) {
 		server := startTextServer(t, []string{open, open, open, open, open, open, open})
@@ -981,75 +1242,143 @@ const (
 		"\r\n"
 )
 
-// proxyHandlers are the two HTTP proxy handlers with the request each sends.
-var proxyHandlers = []struct {
-	name    string
-	handler ModuleHandler
-	request string
-}{
-	{"credentials", HTTPProxyHandler, proxyRequestWithCredential},
-	{"no-auth check", HTTPProxyNoAuthHandler, proxyRequestWithoutCredential},
-}
+// asksForBasic is what a proxy that wants a credential says to a client
+// without one.
+var asksForBasic = messageHead("HTTP/1.1 407 Proxy Authentication Required", `Proxy-Authenticate: Basic realm="proxy"`)
 
-// TestHTTPProxyHandlersSendOneGETAndReadTheStatusLine sets the two handlers
-// side by side, because they read the same answers differently: what the
-// handler with a credential reports as an error, the no-auth check reads as
-// "not open".
-func TestHTTPProxyHandlersSendOneGETAndReadTheStatusLine(t *testing.T) {
-	// outcome is what a handler returns: its verdict and its error's text.
-	type outcome struct {
-		ok  bool
-		err string
-	}
-	accepted, refused := outcome{ok: true}, outcome{}
-	failed := func(text string) outcome { return outcome{err: text} }
+// TestHTTPProxyHandlerAsksFirstWhatTheProxyWantsOfAClientWithoutACredential:
+// what a proxy says to a credential is only worth something if it says 407 to
+// a client without one. One that forwards for anybody, or turns everybody
+// away by rule, answers every credential alike, and reading that answer as a
+// verdict would make every credential on the list valid.
+func TestHTTPProxyHandlerAsksFirstWhatTheProxyWantsOfAClientWithoutACredential(t *testing.T) {
+	ok200 := messageHead("HTTP/1.1 200 OK", "Content-Type: text/html")
 
 	cases := []struct {
-		name  string
-		reply string     // "" hangs up without an answer
-		want  [2]outcome // from HTTPProxyHandler, then from HTTPProxyNoAuthHandler
+		name     string
+		first    string // the proxy's answer to the request without a credential
+		want     bool
+		wantErr  string
+		requests int // per attempt, after the first
+		says     string
 	}{
-		{name: "request forwarded", reply: messageHead("HTTP/1.1 200 OK", "Content-Type: text/html"), want: [2]outcome{accepted, accepted}},
-		{name: "forwarded, origin answers 301", reply: messageHead("HTTP/1.1 301 Moved Permanently"), want: [2]outcome{accepted, accepted}},
-		{name: "forwarded, origin answers 302", reply: messageHead("HTTP/1.1 302 Found"), want: [2]outcome{accepted, accepted}},
-		{name: "forwarded, origin answers 303", reply: messageHead("HTTP/1.1 303 See Other"), want: [2]outcome{accepted, accepted}},
-		{name: "forwarded, origin answers 307", reply: messageHead("HTTP/1.1 307 Temporary Redirect"), want: [2]outcome{accepted, accepted}},
-		{name: "forwarded, origin answers 308", reply: messageHead("HTTP/1.1 308 Permanent Redirect"), want: [2]outcome{accepted, accepted}},
-		{name: "status without a reason", reply: "HTTP/1.1 200\r\n\r\n", want: [2]outcome{accepted, accepted}},
-		{name: "credential required", reply: messageHead("HTTP/1.1 407 Proxy Authentication Required", `Proxy-Authenticate: Basic realm="proxy"`), want: [2]outcome{refused, refused}},
-		// Pinned as-is: with a credential, 403 reads as "the credential is
-		// valid, the destination is denied". A proxy that denies a client by
-		// rule answers 403 whatever credential it is sent, so every
-		// credential tried against it is reported as valid.
-		{name: "forbidden", reply: messageHead("HTTP/1.1 403 Forbidden"), want: [2]outcome{accepted, refused}},
-		{name: "origin-style 401", reply: messageHead("HTTP/1.1 401 Unauthorized"), want: [2]outcome{failed("unexpected proxy response: 401"), refused}},
-		{name: "not found", reply: messageHead("HTTP/1.1 404 Not Found"), want: [2]outcome{failed("unexpected proxy response: 404"), refused}},
-		{name: "bad gateway", reply: messageHead("HTTP/1.1 502 Bad Gateway"), want: [2]outcome{failed("unexpected proxy response: 502"), refused}},
-		// The status is whatever stands between the first two spaces.
-		{name: "two spaces before the status", reply: "HTTP/1.1  200 OK\r\n\r\n", want: [2]outcome{failed("unexpected proxy response: "), refused}},
-		{name: "another service's greeting", reply: "220 mail.example ESMTP\r\n", want: [2]outcome{failed("unexpected proxy response: mail.example"), refused}},
-		{name: "another service's banner", reply: "SSH-2.0-OpenSSH_9.6\r\n", want: [2]outcome{failed(`malformed HTTP response: "SSH-2.0-OpenSSH_9.6\r\n"`), refused}},
-		// Pinned as-is: the status line is not checked for the protocol it
-		// names, so another protocol's 200 reads as a proxy that forwards.
-		{name: "another protocol answering 200", reply: messageHead("RTSP/1.0 200 OK", "CSeq: 1"), want: [2]outcome{accepted, accepted}},
-		{name: "hung up on", reply: "", want: [2]outcome{failed("EOF"), failed("EOF")}},
-		{name: "cut off inside the status line", reply: "HTTP/1.1 200 OK", want: [2]outcome{failed("EOF"), failed("EOF")}},
+		{name: "a proxy that wants Basic credentials", first: asksForBasic, want: true, requests: 1},
+		{name: "a proxy that says 407 and names no scheme", first: messageHead("HTTP/1.1 407 Proxy Authentication Required"), want: true, requests: 1},
+		{name: "a proxy that takes Basic among others", first: messageHead("HTTP/1.1 407 Proxy Authentication Required", "Proxy-Authenticate: Negotiate", "Proxy-Authenticate: NTLM", `Proxy-Authenticate: Basic realm="proxy"`), want: true, requests: 1},
+		{name: "a proxy that forwards for anybody", first: ok200, wantErr: errHTTPProxyOpen.Error(), says: "answers a client without a credential the same as one with"},
+		{name: "a proxy that turns everybody away", first: messageHead("HTTP/1.1 403 Forbidden"), wantErr: errHTTPProxyOpen.Error(), says: "answers a client without a credential the same as one with"},
+		{name: "a proxy that wants credentials of another kind", first: messageHead("HTTP/1.1 407 Proxy Authentication Required", "Proxy-Authenticate: Negotiate", "Proxy-Authenticate: NTLM"), wantErr: "http-proxy: the proxy asks for Negotiate, NTLM credentials, and this module sends Basic ones only (nothing to test)", says: "asks for Negotiate, NTLM credentials"},
 	}
 
 	for _, tc := range cases {
-		for i, proxy := range proxyHandlers {
-			t.Run(tc.name+"/"+proxy.name, func(t *testing.T) {
-				var script []string
-				if tc.reply != "" {
-					script = []string{tc.reply}
-				}
-				server := startTextServer(t, script)
+		t.Run(tc.name, func(t *testing.T) {
+			warned.Clear()
+			log := captureLog(t)
+			// The first connection is the question; every one after it gets
+			// the answer of a proxy that forwards.
+			server := startTextServer(t, []string{tc.first}, []string{ok200}, []string{ok200})
 
-				ok, err := attempt(t, proxy.handler, server.target, "alice", "secret")
-				checkOutcome(t, ok, err, tc.want[i].ok, tc.want[i].err)
-				server.expect(t, []string{proxy.request})
-			})
-		}
+			want := [][]string{{proxyRequestWithoutCredential}}
+			for range 2 {
+				ok, err := attempt(t, HTTPProxyHandler, server.target, "alice", "secret")
+				checkOutcome(t, ok, err, tc.want, tc.wantErr)
+				for range tc.requests {
+					want = append(want, []string{proxyRequestWithCredential})
+				}
+			}
+			// Asked once: the second attempt goes by what the first found out.
+			server.expect(t, want...)
+
+			if tc.says == "" && log.Len() != 0 {
+				t.Errorf("the console says %q, want nothing", log)
+			}
+			if got := strings.Count(log.String(), tc.says); tc.says != "" && got != 1 {
+				t.Errorf("the console holds %q %d time(s), want once: %q", tc.says, got, log)
+			}
+		})
+	}
+}
+
+// TestHTTPProxyHandlerReadsTheAnswerToACredential: from a proxy that says 407
+// to a client without a credential, 407 again is a refusal and nearly
+// anything else shows that the proxy went past the credential.
+func TestHTTPProxyHandlerReadsTheAnswerToACredential(t *testing.T) {
+	cases := []struct {
+		name    string
+		reply   string // "" hangs up without an answer
+		want    bool
+		wantErr string
+	}{
+		{name: "credential refused", reply: asksForBasic},
+		{name: "request forwarded", reply: messageHead("HTTP/1.1 200 OK", "Content-Type: text/html"), want: true},
+		{name: "forwarded, origin answers 301", reply: messageHead("HTTP/1.1 301 Moved Permanently"), want: true},
+		{name: "forwarded, origin answers 404", reply: messageHead("HTTP/1.1 404 Not Found"), want: true},
+		{name: "status without a reason", reply: "HTTP/1.1 200\r\n\r\n", want: true},
+		// The credential was taken, and the proxy will not fetch this
+		// address for its owner.
+		{name: "destination forbidden", reply: messageHead("HTTP/1.1 403 Forbidden"), want: true},
+		// Taken as well: the proxy tried to fetch the address and could not.
+		// A proxy with no way out to the internet says this to every valid
+		// credential.
+		{name: "destination out of reach, 502", reply: messageHead("HTTP/1.1 502 Bad Gateway"), want: true},
+		{name: "destination out of reach, 503", reply: messageHead("HTTP/1.1 503 Service Unavailable"), want: true},
+		{name: "destination out of reach, 504", reply: messageHead("HTTP/1.1 504 Gateway Timeout"), want: true},
+		// The proxy's own trouble with the request.
+		{name: "bad request", reply: messageHead("HTTP/1.1 400 Bad Request"), wantErr: "unexpected proxy response: 400"},
+		{name: "too many requests", reply: messageHead("HTTP/1.1 429 Too Many Requests"), wantErr: "unexpected proxy response: 429"},
+		{name: "internal error", reply: messageHead("HTTP/1.1 500 Internal Server Error"), wantErr: "unexpected proxy response: 500"},
+		// Not HTTP, whatever number it carries.
+		{name: "another protocol answering 200", reply: messageHead("RTSP/1.0 200 OK", "CSeq: 1"), wantErr: `malformed HTTP version "RTSP/1.0"`},
+		{name: "another service's banner", reply: "SSH-2.0-OpenSSH_9.6\r\n", wantErr: `malformed HTTP response "SSH-2.0-OpenSSH_9.6"`},
+		{name: "hung up on", reply: "", wantErr: "unexpected EOF"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var answer []string
+			if tc.reply != "" {
+				answer = []string{tc.reply}
+			}
+			server := startTextServer(t, []string{asksForBasic}, answer)
+
+			ok, err := attempt(t, HTTPProxyHandler, server.target, "alice", "secret")
+			checkOutcome(t, ok, err, tc.want, tc.wantErr)
+			server.expect(t, []string{proxyRequestWithoutCredential}, []string{proxyRequestWithCredential})
+		})
+	}
+}
+
+// TestHTTPProxyNoAuthHandlerTellsWhetherTheProxyForwardsForAnybody: the check
+// sends one request without a credential. Only a forwarded request is a
+// finding.
+func TestHTTPProxyNoAuthHandlerTellsWhetherTheProxyForwardsForAnybody(t *testing.T) {
+	cases := []struct {
+		name    string
+		reply   string
+		want    bool
+		wantErr string
+	}{
+		{name: "request forwarded", reply: messageHead("HTTP/1.1 200 OK"), want: true},
+		{name: "forwarded, origin answers 302", reply: messageHead("HTTP/1.1 302 Found"), want: true},
+		{name: "credential required", reply: asksForBasic},
+		{name: "forbidden", reply: messageHead("HTTP/1.1 403 Forbidden")},
+		{name: "bad gateway", reply: messageHead("HTTP/1.1 502 Bad Gateway")},
+		{name: "another protocol answering 200", reply: messageHead("RTSP/1.0 200 OK", "CSeq: 1"), wantErr: `malformed HTTP version "RTSP/1.0"`},
+		{name: "hung up on", reply: "", wantErr: "unexpected EOF"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var answer []string
+			if tc.reply != "" {
+				answer = []string{tc.reply}
+			}
+			server := startTextServer(t, answer)
+
+			ok, err := attempt(t, HTTPProxyNoAuthHandler, server.target, "alice", "secret")
+			checkOutcome(t, ok, err, tc.want, tc.wantErr)
+			server.expect(t, []string{proxyRequestWithoutCredential})
+		})
 	}
 }
 
@@ -1057,12 +1386,12 @@ func TestHTTPProxyHandlersSendOneGETAndReadTheStatusLine(t *testing.T) {
 // not the credential, that decides whether a Proxy-Authorization line goes
 // out. "Og==" is a lone colon in Base64.
 func TestHTTPProxyHandlerSendsAnEmptyCredentialAsACredential(t *testing.T) {
-	server := startTextServer(t, []string{messageHead("HTTP/1.1 407 Proxy Authentication Required")})
+	server := startTextServer(t, []string{asksForBasic}, []string{asksForBasic})
 
 	ok, err := attempt(t, HTTPProxyHandler, server.target, "", "")
 	checkOutcome(t, ok, err, false, "")
 
-	server.expect(t, []string{
+	server.expect(t, []string{proxyRequestWithoutCredential}, []string{
 		"GET http://www.example.com/ HTTP/1.0\r\n" +
 			"Host: www.example.com\r\n" +
 			"Proxy-Authorization: Basic Og==\r\n" +
@@ -1072,13 +1401,18 @@ func TestHTTPProxyHandlerSendsAnEmptyCredentialAsACredential(t *testing.T) {
 }
 
 func TestHTTPProxyHandlersUseTLSForAnEncryptedTarget(t *testing.T) {
-	for _, proxy := range proxyHandlers {
-		t.Run(proxy.name, func(t *testing.T) {
-			server := startTLSTextServer(t, []string{messageHead("HTTP/1.1 200 OK")})
+	t.Run("credentials", func(t *testing.T) {
+		server := startTLSTextServer(t, []string{asksForBasic}, []string{messageHead("HTTP/1.1 200 OK")})
 
-			ok, err := attempt(t, proxy.handler, server.target, "alice", "secret")
-			checkOutcome(t, ok, err, true, "")
-			server.expect(t, []string{proxy.request})
-		})
-	}
+		ok, err := attempt(t, HTTPProxyHandler, server.target, "alice", "secret")
+		checkOutcome(t, ok, err, true, "")
+		server.expect(t, []string{proxyRequestWithoutCredential}, []string{proxyRequestWithCredential})
+	})
+	t.Run("no-auth check", func(t *testing.T) {
+		server := startTLSTextServer(t, []string{messageHead("HTTP/1.1 200 OK")})
+
+		ok, err := attempt(t, HTTPProxyNoAuthHandler, server.target, "alice", "secret")
+		checkOutcome(t, ok, err, true, "")
+		server.expect(t, []string{proxyRequestWithoutCredential})
+	})
 }

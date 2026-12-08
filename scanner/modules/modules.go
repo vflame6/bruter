@@ -33,7 +33,7 @@ var Modules = map[string]Module{
 		Help:        "Cisco IOS Telnet module (port 23)",
 		DefaultPort: 23, Handler: CiscoHandler, DefaultUsername: "cisco", DefaultPassword: "cisco",
 		VulnChecks: []VulnCheck{
-			{Name: "no-password", Handler: CiscoHandler, Creds: []Credential{
+			{Name: "no-password", Handler: CiscoNoPasswordHandler, Creds: []Credential{
 				{Username: "", Password: ""},
 			}},
 		},
@@ -312,9 +312,7 @@ var Modules = map[string]Module{
 		Help:        "SIP Digest authentication module (port 5060)",
 		DefaultPort: 5060, Handler: SIPHandler, DefaultUsername: "admin", DefaultPassword: "admin",
 		VulnChecks: []VulnCheck{
-			{Name: "no-auth", Handler: SIPHandler, Creds: []Credential{
-				{Username: "test", Password: "test"},
-			}},
+			{Name: "no-auth", Handler: SIPNoAuthHandler, Creds: []Credential{{}}},
 		},
 	},
 	"smpp": {
@@ -558,6 +556,22 @@ func (t *Target) SetExtra(key, value string) {
 		t.Extra = make(map[string]string)
 	}
 	t.Extra[key] = value
+}
+
+// FirstTime reports whether key is new to the target, and marks it. Of
+// several callers at once only one is told so: it is for what is to be said
+// or done once per target however many attempts come upon it.
+func (t *Target) FirstTime(key string) bool {
+	t.Mutex.Lock()
+	defer t.Mutex.Unlock()
+	if _, seen := t.Extra[key]; seen {
+		return false
+	}
+	if t.Extra == nil {
+		t.Extra = make(map[string]string)
+	}
+	t.Extra[key] = "yes"
+	return true
 }
 
 // GetExtra retrieves a value from the target's Extra map (thread-safe via Mutex).

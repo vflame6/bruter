@@ -791,9 +791,14 @@ func TestRDPHandlerReadsTheServersStatusCode(t *testing.T) {
 		// Protected Users this way, whatever the password. It is not a verdict
 		// on the password, and not a fault of the server either.
 		{"account restriction", 0xC000006E, false, false},
-		// The account is out of use, whatever the password.
-		{"account disabled", 0xC0000072, false, false},
-		{"account locked out", 0xC0000234, false, false},
+		// Windows looks at the password before it looks at whether the
+		// account is in use: a wrong one is a logon failure on a disabled
+		// account as on any other.
+		{"account disabled", 0xC0000072, true, false},
+		{"account expired", 0xC0000193, true, false},
+		// A locked account is the exception: it gets this whatever the
+		// password, which has not been tested then.
+		{"account locked out", 0xC0000234, false, true},
 		// Not about the credential: NTLM is blocked on this server.
 		{"an unrelated status", 0xC0000418, false, true},
 	}
@@ -808,6 +813,9 @@ func TestRDPHandlerReadsTheServersStatusCode(t *testing.T) {
 			ok, err := attempt(t, RDPHandler, server.target(), "alice", "not-the-password")
 			if ok != tc.want || (err != nil) != tc.wantErr {
 				t.Errorf("status 0x%08X: handler returned (%v, %v), want (%v, error: %v)", tc.code, ok, err, tc.want, tc.wantErr)
+			}
+			if locked := tc.code == 0xC0000234; errors.Is(err, ErrAccountLocked) != locked {
+				t.Errorf("the error says that the account is locked: %v, want %v (%v)", !locked, locked, err)
 			}
 			if tc.wantErr && err != nil && !strings.Contains(err.Error(), fmt.Sprintf("0x%08X", tc.code)) {
 				t.Errorf("error = %v, want it to name the status 0x%08X", err, tc.code)

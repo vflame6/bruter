@@ -17,25 +17,44 @@ func CassandraHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeo
 		Username: credential.Username,
 		Password: credential.Password,
 	})
-	if err != nil {
-		msg := strings.ToLower(err.Error())
-		if strings.Contains(msg, "auth") || strings.Contains(msg, "credential") ||
-			strings.Contains(msg, "username") || strings.Contains(msg, "password") {
-			return false, nil
-		}
+	switch {
+	case err == nil:
+		return true, nil
+	case cassandraSays(err, cqlBadCredentials...):
+		return false, nil
+	default:
+		// Not the server's verdict on the password: nothing answered, or
+		// the server wants a kind of logon the driver does not speak.
 		return false, err
 	}
-
-	return true, nil
 }
 
 // CassandraNoAuthHandler checks if Cassandra is accessible without authentication.
 func CassandraNoAuthHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
-	if err := cassandraStartup(dialer, timeout, target, nil); err != nil {
+	err := cassandraStartup(dialer, timeout, target, nil)
+	switch {
+	case err == nil:
+		return true, nil
+	case cassandraSays(err, cqlWantsLogon):
 		return false, nil
+	default:
+		return false, err
 	}
+}
 
-	return true, nil
+// The driver hands a server's answer on as text inside its own error, so the
+// text is what there is to read. cqlBadCredentials is error 0x0100 in the
+// words of Cassandra ("Provided username admin and/or password are
+// incorrect"), ScyllaDB ("Username and/or password are incorrect") and
+// DataStax Enterprise; cqlWantsLogon is the driver's own complaint about a
+// server that asks a client without credentials to authenticate.
+var cqlBadCredentials = []string{"password are incorrect", "failed to login"}
+
+const cqlWantsLogon = "authentication required"
+
+// cassandraSays reports whether the error carries one of the given texts.
+func cassandraSays(err error, texts ...string) bool {
+	return utils.ContainsAny(strings.ToLower(err.Error()), texts...)
 }
 
 // cassandraStartup opens a CQL session with the target and closes it again.

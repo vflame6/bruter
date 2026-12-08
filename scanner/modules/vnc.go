@@ -9,6 +9,7 @@ import (
 	"math/bits"
 	"net"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -60,13 +61,17 @@ func VNCHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout tim
 		return false, err
 	}
 	if len(offered) == 0 {
-		return false, readFailureReason(conn)
+		// The server turns the connection down and says why. "Too many
+		// security failures" (TigerVNC, RealVNC) or "Too many authentication
+		// failures" (LibVNCServer) is a block on this host.
+		refusal := readFailureReason(conn)
+		if strings.Contains(strings.ToLower(refusal.Error()), "too many") {
+			return false, vncBlocked(target, strings.TrimPrefix(refusal.Error(), "vnc: server refused: "))
+		}
+		return false, refusal
 	}
 	if !slices.Contains(offered, vncSecVNCAuth) {
-		if decided {
-			return false, fmt.Errorf("vnc: server requires security type %d, not VNC auth", offered[0])
-		}
-		return false, fmt.Errorf("vnc: server does not support VNC authentication")
+		return false, vncNothingToSend(target, offered)
 	}
 	if !decided {
 		// Select VNC Authentication
@@ -107,9 +112,40 @@ func VNCHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout tim
 	case vncAuthFailed:
 		return false, nil
 	default:
-		// Some servers send result=2 for "too many attempts"
-		return false, nil
+		// 2 is "too many attempts" (TightVNC): the server answers so
+		// whatever the password, until it lets this host try again.
+		return false, vncBlocked(target, fmt.Sprintf("result %d", result))
 	}
+}
+
+// vncNothingToSend is the error of an attempt on a server that does not take
+// a VNC password: one that asks for none, which the no-auth check reports, or
+// one that wants a logon of another kind. The server was reached, and the
+// console is told once why nothing is tried on it.
+func vncNothingToSend(target *Target, offered []uint32) error {
+	addr := target.Addr()
+	if slices.Contains(offered, vncSecNone) {
+		err := fmt.Errorf("vnc: the server asks for no password (%w)", ErrNothingToTest)
+		warnOnce("vnc-open/"+addr, "%v: there is none to find on %s", err, addr)
+		return err
+	}
+
+	types := make([]string, len(offered))
+	for i, secType := range offered {
+		types[i] = strconv.FormatUint(uint64(secType), 10)
+	}
+	err := fmt.Errorf("vnc: the server takes security types %s and not the VNC password this module sends (%w)", strings.Join(types, ", "), ErrNothingToTest)
+	warnOnce("vnc-types/"+addr, "%v: nothing is tried on %s", err, addr)
+	return err
+}
+
+// vncBlocked is the error of an attempt the server would not look at because
+// of the wrong passwords before it. The console is told once: what is tried
+// while the block lasts gets no answer, and servers lengthen it with every
+// further wrong password.
+func vncBlocked(target *Target, said string) error {
+	warnOnce("vnc-blocked/"+target.Addr(), "vnc %s: the server blocks this host after a number of wrong passwords (%s); passwords tried while it does are not tested", target.Addr(), said)
+	return fmt.Errorf("vnc: the server has stopped taking passwords from this host (%s)", said)
 }
 
 // VNCNoAuthHandler checks if a VNC server allows connections without authentication
@@ -158,9 +194,15 @@ func vncOpen(conn net.Conn) (offered []uint32, decided bool, err error) {
 		return nil, false, fmt.Errorf("vnc: invalid server version: %q", string(serverVer))
 	}
 
-	// Respond with 3.8 to a server at 3.7 or above, otherwise match server
+	if major < 3 {
+		return nil, false, fmt.Errorf("vnc: unsupported protocol version: %q", string(serverVer))
+	}
+
+	// The client names the version it will speak, which may not be above
+	// the server's: 3.8 to a server at 3.8 or beyond, otherwise the
+	// server's own.
 	clientVer := "RFB 003.008\n"
-	if major < 3 || (major == 3 && minor < 7) {
+	if major == 3 && minor < 8 {
 		clientVer = fmt.Sprintf("RFB %03d.%03d\n", major, minor)
 	}
 	if _, err = conn.Write([]byte(clientVer)); err != nil {

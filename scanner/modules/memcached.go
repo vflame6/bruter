@@ -3,10 +3,19 @@ package modules
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"time"
 
 	"github.com/vflame6/bruter/utils"
+)
+
+// Status of a response in the binary protocol.
+const (
+	memcachedOK             = 0x0000
+	memcachedAuthErrorOld   = 0x0008 // as early servers numbered it
+	memcachedAuthError      = 0x0020
+	memcachedUnknownCommand = 0x0081
 )
 
 // MemcachedHandler is an implementation of ModuleHandler for Memcached SASL authentication.
@@ -63,49 +72,76 @@ func MemcachedHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeo
 	}
 
 	if respHeader[0] != 0x81 { // Magic: response
-		return false, nil
+		return false, fmt.Errorf("memcached: not a reply in the binary protocol (first byte %#02x)", respHeader[0])
 	}
 
-	status := binary.BigEndian.Uint16(respHeader[6:8])
-
-	// Status 0x0000 = success, 0x0020 = auth error, 0x0008 = auth error (older).
-	switch status {
-	case 0x0000:
+	// Only two answers are about the credential. A server that does not
+	// know the command was started without SASL and asks nobody for one;
+	// one that is out of memory or busy has not looked at it.
+	switch status := binary.BigEndian.Uint16(respHeader[6:8]); status {
+	case memcachedOK:
 		return true, nil
-	case 0x0008, 0x0020:
+	case memcachedAuthError, memcachedAuthErrorOld:
 		return false, nil
+	case memcachedUnknownCommand:
+		err := fmt.Errorf("memcached: the server has SASL switched off and asks for no credential (%w)", ErrNothingToTest)
+		warnOnce("memcached-open/"+addr, "%v: there is none to find on %s", err, addr)
+		return false, err
 	default:
-		return false, nil
+		return false, fmt.Errorf("memcached: unexpected status %#04x in the answer to the logon", status)
 	}
 }
 
-// MemcachedNoAuthHandler checks if Memcached is accessible without SASL authentication
-// by sending a text-protocol "version" command.
+// MemcachedNoAuthHandler checks if Memcached is accessible without SASL
+// authentication, with a command that a server with SASL on wants a logon
+// for.
+//
+// It asks in the binary protocol first. That is all a server with SASL on
+// speaks: it answers a binary command at once, with a refusal, and leaves a
+// line of the text protocol unanswered for as long as the client waits. A
+// server that does not answer in the binary protocol may be set up for the
+// text protocol alone, and is asked in that.
 func MemcachedNoAuthHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
-	addr := target.Addr()
+	// No-op: 24 bytes of header, and nothing after it.
+	noop := make([]byte, 24)
+	noop[0], noop[1] = 0x80, 0x0a
 
-	conn, err := dialer.DialAutoContext(ctx, "tcp", addr, target.Encryption)
+	reply, binaryErr := memcachedAsk(ctx, dialer, timeout, target, noop, 24)
+	if binaryErr == nil && len(reply) == 24 && reply[0] == 0x81 {
+		switch status := binary.BigEndian.Uint16(reply[6:8]); status {
+		case memcachedOK:
+			return true, nil
+		case memcachedAuthError, memcachedAuthErrorOld:
+			return false, nil
+		default:
+			return false, fmt.Errorf("memcached: unexpected status %#04x in the answer to a command without a logon", status)
+		}
+	}
+
+	reply, err := memcachedAsk(ctx, dialer, timeout, target, []byte("version\r\n"), len("VERSION"))
 	if err != nil {
 		return false, err
+	}
+	return string(reply) == "VERSION", nil
+}
+
+// memcachedAsk sends one request on a connection of its own and returns the
+// first want bytes of the answer.
+func memcachedAsk(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, request []byte, want int) ([]byte, error) {
+	conn, err := dialer.DialAutoContext(ctx, "tcp", target.Addr(), target.Encryption)
+	if err != nil {
+		return nil, err
 	}
 	defer func() { _ = conn.Close() }()
 
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 
-	if _, err = conn.Write([]byte("version\r\n")); err != nil {
-		return false, err
+	if _, err = conn.Write(request); err != nil {
+		return nil, err
 	}
-
-	buf := make([]byte, 256)
-	n, err := conn.Read(buf)
-	if err != nil {
-		return false, err
+	reply := make([]byte, want)
+	if _, err = io.ReadFull(conn, reply); err != nil {
+		return nil, err
 	}
-
-	response := string(buf[:n])
-	if len(response) >= 7 && response[:7] == "VERSION" {
-		return true, nil
-	}
-
-	return false, nil
+	return reply, nil
 }

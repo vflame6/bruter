@@ -2,13 +2,13 @@ package modules
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"net/url"
 	"time"
 
 	go_ora "github.com/sijms/go-ora/v2"
+	"github.com/sijms/go-ora/v2/configurations"
 	"github.com/sijms/go-ora/v2/network"
 	"github.com/vflame6/bruter/logger"
 	"github.com/vflame6/bruter/utils"
@@ -17,6 +17,14 @@ import (
 // TargetDatabaseKey is the Target.Extra key the scanner uses to pass
 // --database through to the modules that log on to a named database.
 const TargetDatabaseKey = "database"
+
+// What the module tells a server about the client it is, in place of what
+// the driver would find out about this machine.
+const (
+	oracleClientHost    = "localhost"
+	oracleClientUser    = "user"
+	oracleClientProgram = "client"
+)
 
 // Answers of an Oracle server or its listener that the module reads.
 const (
@@ -86,20 +94,35 @@ func oracleLogon(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout ti
 		connection.RawQuery = url.Values{"SID": {database}}.Encode()
 	}
 
-	connector := go_ora.NewConnector(connection.String())
-	if oraConn, ok := connector.(*go_ora.OracleConnector); ok {
-		oraConn.Dialer(dialer) // proxy/interface support via ProxyAwareDialer
+	config, err := configurations.ParseConfig(connection.String())
+	if err != nil {
+		return err
 	}
+	config.Dialer = dialer // proxy/interface support via ProxyAwareDialer
 
-	db := sql.OpenDB(connector)
-	defer func() { _ = db.Close() }()
-	db.SetMaxOpenConns(1)
-	db.SetConnMaxLifetime(timeout)
+	// The driver fills these in from the machine it runs on, and the server
+	// writes them to the listener's log and to its audit trail: the name of
+	// this host, of the account the program runs as, and the path of the
+	// program. None of that is the tested party's to know.
+	config.HostName = oracleClientHost
+	config.OSUserName = oracleClientUser
+	config.DomainName = ""
+	config.ProgramPath = oracleClientProgram
+	config.ProgramName = oracleClientProgram
 
-	pingCtx, cancel := context.WithTimeout(ctx, timeout)
+	// A connection of the driver's own rather than one through database/sql,
+	// which only takes the connection string and would build the settings
+	// above again from it.
+	conn, err := go_ora.NewConnection("", config)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+
+	logonCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	return db.PingContext(pingCtx)
+	return conn.OpenWithContext(logonCtx)
 }
 
 // oracleCode returns the ORA- code of a server's or listener's answer, and 0
@@ -142,8 +165,8 @@ func oracleVerdict(err error, target *Target, database, account string) (bool, e
 		// nothing to learn from the attempts that get it. Said once per
 		// account: a default profile locks one after ten failed logons, and
 		// the lock may be this run's doing.
-		warnOnce("oracle-locked/"+target.Addr()+"/"+account, "%s: account %s is locked; the server answers so whatever the password, and its passwords cannot be tested", where, account)
-		return false, nil
+		warnOnce("oracle-locked/"+target.Addr()+"/"+account, "%s: account %s is locked; the server answers so whatever the password, and its passwords are not tested while that lasts", where, account)
+		return false, fmt.Errorf("oracle: account %s is locked (%w)", account, ErrAccountLocked)
 
 	case oraUnknownService, oraUnknownSID:
 		err := fmt.Errorf("oracle: the listener at %s knows no database named %q; pass a service name or SID it serves with --database", target.Addr(), database)

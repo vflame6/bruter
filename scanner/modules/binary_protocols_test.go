@@ -196,12 +196,10 @@ func TestVNCHandlersAnswerTheServersProtocolVersion(t *testing.T) {
 		{"a version between 3.3 and 3.7 is echoed", "RFB 003.005\n", "RFB 003.005\n", oneTypeNext},
 		{"RFB 3.889, as Apple's screen sharing calls itself", "RFB 003.889\n", "RFB 003.008\n", aListNext},
 		{"a version above 3.8", "RFB 004.001\n", "RFB 003.008\n", aListNext},
-		// Pinned as-is: a client should never ask for a higher version than
-		// the server offered, and 3.8 is higher than 3.7.
-		{"RFB 3.7 is answered with 3.8", "RFB 003.007\n", "RFB 003.008\n", aListNext},
-		// Pinned as-is: a major version below 3 is echoed like an old one,
-		// and then a list is expected like from a new one.
-		{"a major version below 3", "RFB 002.002\n", "RFB 002.002\n", aListNext},
+		// A client may not ask for a higher version than the server named.
+		{"RFB 3.7", "RFB 003.007\n", "RFB 003.007\n", aListNext},
+		// There never was one.
+		{"a major version below 3", "RFB 002.002\n", "", "vnc: unsupported protocol version"},
 		{"another service on the port", "SSH-2.0-OpenSSH_9.6\r\n", "", "vnc: invalid server version"},
 		{"a banner cut short", "RFB 003", "", "vnc: read server version"},
 		{"hung up on at once", "", "", "vnc: read server version"},
@@ -258,11 +256,11 @@ func TestVNCHandlerNegotiatesVNCAuthenticationAndReadsTheResult(t *testing.T) {
 			verdict{ok: true}, "RFB 003.008\n\x02" + vncResponseSecret,
 		},
 		{
-			// Pinned as-is: result 2 says the server has stopped listening to
-			// this client, not that the password is wrong.
+			// Result 2 says the server has stopped listening to this client,
+			// not that the password is wrong.
 			"too many attempts, as a result",
 			[]turn{rfb38, {say: "\x01\x02", hear: 1}, challenge, {say: "\x00\x00\x00\x02"}},
-			verdict{}, "RFB 003.008\n\x02" + vncResponseSecret,
+			verdict{errorHas: "vnc: the server has stopped taking passwords from this host"}, "RFB 003.008\n\x02" + vncResponseSecret,
 		},
 		{
 			"hung up on instead of a result",
@@ -275,9 +273,17 @@ func TestVNCHandlerNegotiatesVNCAuthenticationAndReadsTheResult(t *testing.T) {
 			verdict{errorHas: "vnc: read challenge"}, "RFB 003.008\n\x02",
 		},
 		{
-			"no VNC authentication on offer",
+			// A server without a password is reached, and has none to find.
+			"no password asked for",
 			[]turn{rfb38, {say: "\x02\x01\x12"}},
-			verdict{errorHas: "vnc: server does not support VNC authentication"}, "RFB 003.008\n",
+			verdict{errorHas: "vnc: the server asks for no password (nothing to test)"}, "RFB 003.008\n",
+		},
+		{
+			// So with one that wants what the module does not send: here
+			// VeNCrypt and Apple's logon by name and password.
+			"only security types the module does not have",
+			[]turn{rfb38, {say: "\x02\x13\x1e"}},
+			verdict{errorHas: "vnc: the server takes security types 19, 30 and not the VNC password this module sends (nothing to test)"}, "RFB 003.008\n",
 		},
 		{
 			"security types cut short",
@@ -288,7 +294,7 @@ func TestVNCHandlerNegotiatesVNCAuthenticationAndReadsTheResult(t *testing.T) {
 			// No security types at all is a refusal, and the reason follows.
 			"connection refused",
 			[]turn{rfb38, {say: "\x00" + rfbReason(lockout)}},
-			verdict{errorHas: "vnc: server refused: " + lockout}, "RFB 003.008\n",
+			verdict{errorHas: "vnc: the server has stopped taking passwords from this host (" + lockout + ")"}, "RFB 003.008\n",
 		},
 		{
 			"connection refused, hung up on before the reason",
@@ -311,17 +317,17 @@ func TestVNCHandlerNegotiatesVNCAuthenticationAndReadsTheResult(t *testing.T) {
 		{
 			"RFB 3.3, the server asks for no password",
 			[]turn{rfb33, {say: "\x00\x00\x00\x01"}},
-			verdict{errorHas: "vnc: server requires security type 1, not VNC auth"}, "RFB 003.003\n",
+			verdict{errorHas: "vnc: the server asks for no password (nothing to test)"}, "RFB 003.003\n",
 		},
 		{
 			"RFB 3.3, a security type that is VNC authentication only in its last byte",
 			[]turn{rfb33, {say: "\x00\x00\x01\x02"}},
-			verdict{errorHas: "vnc: server requires security type 258, not VNC auth"}, "RFB 003.003\n",
+			verdict{errorHas: "vnc: the server takes security types 258 and not the VNC password this module sends (nothing to test)"}, "RFB 003.003\n",
 		},
 		{
 			"RFB 3.3, connection refused",
 			[]turn{rfb33, {say: "\x00\x00\x00\x00" + rfbReason(lockout)}},
-			verdict{errorHas: "vnc: server refused: " + lockout}, "RFB 003.003\n",
+			verdict{errorHas: "vnc: the server has stopped taking passwords from this host (" + lockout + ")"}, "RFB 003.003\n",
 		},
 	}
 
@@ -335,6 +341,28 @@ func TestVNCHandlerNegotiatesVNCAuthenticationAndReadsTheResult(t *testing.T) {
 				t.Errorf("bytes on the wire = %q, want %q", talk.sent(), tc.wantSent)
 			}
 		})
+	}
+}
+
+// TestVNCHandlerSaysOnceThatAServerAsksForNoPassword: the error alone shows
+// in debug mode only, and a run that found nothing would read as "nothing to
+// find" on a desktop that is open to whoever connects.
+func TestVNCHandlerSaysOnceThatAServerAsksForNoPassword(t *testing.T) {
+	warned.Clear()
+	log := captureLog(t)
+
+	for range 2 {
+		target, _ := scripted(t, turn{say: "RFB 003.008\n", hear: 12}, turn{say: "\x01\x01"})
+		ok, err := attempt(t, VNCHandler, target, "", "secret")
+		verdict{errorHas: "nothing to test"}.check(t, ok, err)
+		if !errors.Is(err, ErrNothingToTest) {
+			t.Errorf("the error does not say that there is nothing to test: %v", err)
+		}
+		ok, err = attempt(t, VNCHandler, target, "", "another")
+		verdict{errorHas: "nothing to test"}.check(t, ok, err)
+	}
+	if got := strings.Count(log.String(), "the server asks for no password"); got != 2 {
+		t.Errorf("the console says so %d time(s) for two servers, want once for each: %q", got, log)
 	}
 }
 
@@ -482,14 +510,16 @@ func TestRPCAPHandlersSendAnAuthenticationRequestAndReadTheReplyType(t *testing.
 		}{
 			{"accepted", rpcapAccepted, verdict{ok: true}},
 			{"refused", h.refusal, verdict{}},
+			{"refused, as rpcapd of libpcap 1.10 says it", rpcapError(18, "Authentication failed"), verdict{}},
 			{"hung up on", "", verdict{errorHas: "EOF"}},
-			// Pinned as-is: anything that is not an authentication reply
-			// counts as a refusal, although another service has not judged
-			// the logon.
-			{"another service on the port", "SSH-2.0-OpenSSH_9.6\r\n", verdict{}},
-			// Pinned as-is: the reply is taken from a single read, and when
-			// that brings one byte the handler returns false without an error.
-			{"a single byte of reply", "\x00", verdict{}},
+			// Errors that are not about the logon: the daemon and the client
+			// do not agree on a protocol version, or the daemon does not
+			// serve the client's host at all.
+			{"an error of another kind", rpcapError(17, "Incompatible version number"), verdict{errorHas: "rpcap: the server answered with error 17: Incompatible version number"}},
+			{"a host the daemon does not serve", rpcapError(10, "The host is not in the allowed host list. Connection refused."), verdict{errorHas: "nothing to test"}},
+			// Another service has not judged the logon.
+			{"another service on the port", "SSH-2.0-OpenSSH_9.6\r\n", verdict{errorHas: "rpcap: not an RPCAP reply"}},
+			{"a single byte of reply", "\x00", verdict{errorHas: "EOF"}},
 		}
 
 		for _, tc := range replies {
@@ -506,16 +536,15 @@ func TestRPCAPHandlersSendAnAuthenticationRequestAndReadTheReplyType(t *testing.
 	}
 }
 
-// TestRPCAPHandlerWritesOnlyTheLowByteOfEachLength is pinned as-is, and looks
-// like a bug: the protocol gives each length 16 bits, but the handler fills in
-// the low byte alone. A user name of 256 bytes is announced as empty and a
-// password of 300 as 44 bytes long, so the server is asked about an account
-// other than the one under test.
-func TestRPCAPHandlerWritesOnlyTheLowByteOfEachLength(t *testing.T) {
+// TestRPCAPHandlerWritesEachLengthInFull: the protocol gives each length 16
+// bits. With the low byte alone, a user name of 256 bytes would be announced
+// as empty and a password of 300 as 44 bytes long, and the server asked about
+// an account other than the one under test.
+func TestRPCAPHandlerWritesEachLengthInFull(t *testing.T) {
 	user := strings.Repeat("u", 256)
 	pass := strings.Repeat("p", 300)
-	// 8 + 256 + 300 bytes of payload, which the header does state in full.
-	request := "\x00\x08\x00\x00\x00\x00\x02\x34" + "\x00\x01\x00\x00" + "\x00\x00" + "\x00\x2c" + user + pass
+	// 8 + 256 + 300 bytes of payload.
+	request := "\x00\x08\x00\x00\x00\x00\x02\x34" + "\x00\x01\x00\x00" + "\x01\x00" + "\x01\x2c" + user + pass
 
 	target, talk := scripted(t, turn{hear: len(request)}, turn{say: rpcapAccepted})
 
@@ -577,7 +606,7 @@ func TestSOCKS5HandlerFacingRepliesThatAreNotSOCKS5OrStopShort(t *testing.T) {
 		{
 			"another service on the port",
 			[]turn{{hear: 3}, {say: "HTTP/1.1 400 Bad Request\r\n\r\n"}},
-			verdict{errorHas: "server chose unexpected method 0x54"}, offer,
+			verdict{errorHas: "socks5: not a SOCKS5 reply"}, offer,
 		},
 		{
 			"half a method reply",
@@ -590,12 +619,11 @@ func TestSOCKS5HandlerFacingRepliesThatAreNotSOCKS5OrStopShort(t *testing.T) {
 			verdict{errorHas: "EOF"}, offer + logon,
 		},
 		{
-			// Pinned as-is: only the method byte of the reply is looked at.
-			// Whatever answers with 02 in second place is sent the logon,
-			// SOCKS5 or not.
+			// Whatever answers with 02 in second place is not sent the
+			// logon unless it speaks SOCKS5.
 			"a reply of another protocol version that names method 2",
-			[]turn{{hear: 3}, {say: "\x04\x02", hear: len(logon)}, {say: "\x01\x00"}},
-			verdict{ok: true}, offer + logon,
+			[]turn{{hear: 3}, {say: "\x04\x02"}},
+			verdict{errorHas: "socks5: not a SOCKS5 reply"}, offer,
 		},
 	}
 
@@ -619,11 +647,10 @@ func TestSOCKS5NoAuthHandlerTakesOnlyVersion5Method0ForAnOpenProxy(t *testing.T)
 		want  verdict
 	}{
 		{"a method that was not offered", "\x05\x02", verdict{}},
-		{"method 0 from another protocol version", "\x04\x00", verdict{}},
 		{"half a reply", "\x05", verdict{errorHas: "EOF"}},
-		// Pinned as-is: another service has not said that it wants
-		// authentication, yet its answer is read as that and not as an error.
-		{"another service on the port", "HTTP/1.1 400 Bad Request\r\n\r\n", verdict{}},
+		// Another service has not said that it wants authentication.
+		{"method 0 from another protocol version", "\x04\x00", verdict{errorHas: "socks5: not a SOCKS5 reply"}},
+		{"another service on the port", "HTTP/1.1 400 Bad Request\r\n\r\n", verdict{errorHas: "socks5: not a SOCKS5 reply"}},
 	}
 
 	for _, tc := range cases {
@@ -887,9 +914,9 @@ func TestCassandraHandlerLogsOnAndReadsTheServersAnswer(t *testing.T) {
 		// Pinned as-is: the server asked for no logon, so the credential was
 		// never judged, and yet it is reported as valid.
 		{"a server without authentication", "", "wrong", verdict{ok: true}, 3, nil},
-		// Pinned as-is: gocql does not answer an authenticator it has not
-		// heard of, and its complaint about one reads as a refused password.
-		{"an authenticator the driver does not know", "com.example.auth.KerberosAuthenticator", "secret", verdict{}, 1, nil},
+		// gocql does not answer an authenticator it has not heard of. The
+		// password was never put to the server, so it was not refused.
+		{"an authenticator the driver does not know", "com.example.auth.KerberosAuthenticator", "secret", verdict{errorHas: "KerberosAuthenticator"}, 1, nil},
 	}
 
 	for _, tc := range cases {
@@ -985,14 +1012,12 @@ func TestCassandraHandlersOpenASessionAndNothingMore(t *testing.T) {
 func TestCassandraHandlersFacingSomethingThatIsNotCassandra(t *testing.T) {
 	for name, target := range strangers(t) {
 		t.Run(name, func(t *testing.T) {
-			ok, err := attemptBriefly(t, CassandraHandler, target)
-			verdict{errorHas: "gocql: unable to create session"}.check(t, ok, err)
-
-			// Pinned as-is: the check takes every failure to mean that
-			// authentication is required, and reports no error even when
-			// nothing answered at all.
-			ok, err = attemptBriefly(t, CassandraNoAuthHandler, target)
-			verdict{}.check(t, ok, err)
+			// Only Cassandra can say that it wants a credential, or that
+			// this one is wrong.
+			for _, handler := range []ModuleHandler{CassandraHandler, CassandraNoAuthHandler} {
+				ok, err := attemptBriefly(t, handler, target)
+				verdict{errorHas: "gocql: unable to create session"}.check(t, ok, err)
+			}
 		})
 	}
 }
@@ -1034,7 +1059,7 @@ func TestCassandraHandlersConnectThroughTheScannersDialer(t *testing.T) {
 		want    verdict
 	}{
 		{"password", CassandraHandler, verdict{errorHas: "socks connect"}},
-		{"no-auth check", CassandraNoAuthHandler, verdict{}}, // Pinned as-is: it reports no error at all.
+		{"no-auth check", CassandraNoAuthHandler, verdict{errorHas: "socks connect"}},
 	}
 
 	for _, tc := range cases {
@@ -1066,7 +1091,7 @@ func TestCassandraHandlersGiveUpOnAServerThatGoesQuietAfterTheLogon(t *testing.T
 		want    verdict
 	}{
 		{"password", CassandraHandler, verdict{errorHas: "within timeout"}},
-		{"no-auth check", CassandraNoAuthHandler, verdict{}}, // Pinned as-is: it reports no error at all.
+		{"no-auth check", CassandraNoAuthHandler, verdict{errorHas: "within timeout"}},
 	}
 
 	for _, h := range handlers {
@@ -1093,6 +1118,10 @@ type fakeNeo4j struct {
 	user, password string
 	// failureCode, when set, is the status every logon is refused with.
 	failureCode, failureText string
+	// lockedFor is how many logons to come are answered the way the real
+	// server answers all of them for some seconds after three wrong
+	// passwords in a row, the right password included.
+	lockedFor int
 
 	open atomic.Int32 // connections not yet closed
 
@@ -1205,6 +1234,12 @@ func (f *fakeNeo4j) serve(conn net.Conn) {
 	if code == "" && f.user != "" && !valid {
 		code, text = "Neo.ClientError.Security.Unauthorized", "The client is unauthorized due to authentication failure."
 	}
+	f.mu.Lock()
+	if f.lockedFor > 0 {
+		f.lockedFor--
+		code, text = neo4jRateLimited, "The client has provided incorrect authentication details too many times in a row."
+	}
+	f.mu.Unlock()
 	if code != "" {
 		writeBoltMessage(conn, 0x7f, 2, "code", code, "message", text)
 		return
@@ -1246,14 +1281,6 @@ func TestNeo4jHandlerLogsOnOverBoltAndReadsTheServersVerdict(t *testing.T) {
 		// Pinned as-is: with authentication disabled the server judges no
 		// credential, and yet this one is reported as valid.
 		{"a server with authentication disabled", &fakeNeo4j{}, "wrong", verdict{ok: true}},
-		// Pinned as-is: after a few failed logons in a row Neo4j answers every
-		// further one like this for some seconds, the right password included.
-		// It is read as that password being wrong.
-		{
-			"logons locked after too many failures",
-			&fakeNeo4j{failureCode: "Neo.ClientError.Security.AuthenticationRateLimit", failureText: "The client has provided incorrect authentication details too many times in a row."},
-			"secret", verdict{},
-		},
 		{
 			"a failure that is not about the logon",
 			&fakeNeo4j{failureCode: "Neo.TransientError.General.DatabaseUnavailable", failureText: "The database is not currently available to serve your request."},
@@ -1268,6 +1295,47 @@ func TestNeo4jHandlerLogsOnOverBoltAndReadsTheServersVerdict(t *testing.T) {
 			ok, err := attempt(t, Neo4jHandler, target, "alice", tc.password)
 			tc.want.check(t, ok, err)
 			checkLogons(t, tc.server, map[string]string{"scheme": "basic", "principal": "alice", "credentials": tc.password})
+		})
+	}
+}
+
+// TestNeo4jHandlerWaitsOutTheLockOnAnAccount: after three wrong passwords in a
+// row Neo4j answers every logon for the account alike for some seconds, the
+// right password included (dbms.security.auth_lock_time). That answer is no
+// verdict. The attempt waits and asks again, and gives up with an error if
+// the lock does not end.
+func TestNeo4jHandlerWaitsOutTheLockOnAnAccount(t *testing.T) {
+	wait := neo4jLockTime
+	neo4jLockTime = 10 * time.Millisecond
+	t.Cleanup(func() { neo4jLockTime = wait })
+
+	cases := []struct {
+		name       string
+		lockedFor  int
+		password   string
+		want       verdict
+		wantLogons int
+	}{
+		{"the right password, asked again once the lock is over", 2, "secret", verdict{ok: true}, 3},
+		{"a wrong password, likewise", 1, "wrong", verdict{}, 2},
+		{"a lock that does not end", 1000, "secret", verdict{errorHas: neo4jRateLimited}, neo4jLockTries},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			warned.Clear()
+			log := captureLog(t)
+			server := &fakeNeo4j{user: "alice", password: "secret", lockedFor: tc.lockedFor}
+			target := startServer(t, server.serve)
+
+			ok, err := attempt(t, Neo4jHandler, target, "alice", tc.password)
+			tc.want.check(t, ok, err)
+			if _, logons := server.seen(); len(logons) != tc.wantLogons {
+				t.Errorf("%d logon(s) on the wire, want %d", len(logons), tc.wantLogons)
+			}
+			if got := strings.Count(log.String(), "locks an account"); got != 1 {
+				t.Errorf("the console explains the wait %d time(s), want once: %q", got, log)
+			}
 		})
 	}
 }
@@ -1313,15 +1381,13 @@ func TestNeo4jHandlersCloseTheirConnection(t *testing.T) {
 func TestNeo4jHandlersFacingSomethingThatIsNotNeo4j(t *testing.T) {
 	for name, target := range strangers(t) {
 		t.Run(name, func(t *testing.T) {
-			if ok, err := attemptBriefly(t, Neo4jHandler, target); ok || err == nil {
-				t.Errorf("handler returned (%v, %v), want an error", ok, err)
+			// Only Neo4j can say that it wants a credential, or that this
+			// one is wrong.
+			for name, handler := range map[string]ModuleHandler{"password": Neo4jHandler, "no-auth check": Neo4jNoAuthHandler} {
+				if ok, err := attemptBriefly(t, handler, target); ok || err == nil {
+					t.Errorf("%s: handler returned (%v, %v), want an error", name, ok, err)
+				}
 			}
-
-			// Pinned as-is: the check takes every failure to mean that
-			// authentication is required, and reports no error even when
-			// nothing answered at all.
-			ok, err := attemptBriefly(t, Neo4jNoAuthHandler, target)
-			verdict{}.check(t, ok, err)
 		})
 	}
 }
@@ -1349,7 +1415,7 @@ var neo4jHandlers = []struct {
 	failure verdict
 }{
 	{"password", Neo4jHandler, verdict{errorHas: "ConnectivityError"}},
-	{"no-auth check", Neo4jNoAuthHandler, verdict{}}, // Pinned as-is: it reports no error at all.
+	{"no-auth check", Neo4jNoAuthHandler, verdict{errorHas: "ConnectivityError"}},
 }
 
 func TestNeo4jHandlersDoNotConnectOnceTheRunIsCancelled(t *testing.T) {

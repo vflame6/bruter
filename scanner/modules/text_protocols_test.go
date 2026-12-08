@@ -4,8 +4,11 @@ import (
 	"bufio"
 	"cmp"
 	"context"
+	"crypto/hmac"
+	"crypto/md5"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -276,26 +279,38 @@ const (
 func TestCiscoHandlerAnswersTheLoginPromptsAndReadsTheVerdict(t *testing.T) {
 	const login = "alice\r\nsecret\r\n" // the user name, then the password
 
+	shortTelnetQuiet(t)
 	runTextCases(t, CiscoHandler, 0, []textCase{
+		// A line configured with "no login" asks for nothing. There is no
+		// credential to find on it, which is not the same as no answer.
+		{name: "a session without a login", server: []string{"\r\nRouter>"}, wantErr: "gives a session without a login (nothing to test)", sent: ""},
+		// The banner before the login may be drawn with anything.
+		{name: "a banner drawn with the characters of a prompt", server: []string{"\r\n#### Authorized access only >>> ####\r\n" + iosAsksUser, iosAsksPassword, "\r\nRouter>"}, want: true, sent: login},
 		{name: "let in, user mode", server: []string{iosAsksUser, iosAsksPassword, "\r\nRouter>"}, want: true, sent: login},
 		{name: "let in, privileged mode", server: []string{iosAsksUser, iosAsksPassword, "\r\nRouter#"}, want: true, sent: login},
 		// A line with only a password set never asks who is calling.
 		{name: "line password only", server: []string{iosBanner + "Password: ", "\r\nRouter>"}, want: true, sent: "secret\r\n"},
 		{name: "prompts in other spellings", server: []string{"\r\nlogin: ", "\r\npassword: ", "\r\nswitch>"}, want: true, sent: login},
 		// IOS opens with Telnet option negotiation: WILL ECHO, WILL
-		// SUPPRESS-GO-AHEAD, DO TERMINAL-TYPE, DO NAWS. None of it is answered.
-		{name: "option negotiation first", server: []string{"\xff\xfb\x01\xff\xfb\x03\xff\xfd\x18\xff\xfd\x1f" + iosAsksUser, iosAsksPassword, "\r\nRouter>"}, want: true, sent: login},
+		// SUPPRESS-GO-AHEAD, DO TERMINAL-TYPE, DO NAWS. The first two are
+		// agreed to and the others declined, so the device knows where it
+		// stands.
+		{name: "option negotiation first", server: []string{"\xff\xfb\x01\xff\xfb\x03\xff\xfd\x18\xff\xfd\x1f" + iosAsksUser, iosAsksPassword, "\r\nRouter>"}, want: true,
+			sent: "\xff\xfd\x01\xff\xfd\x03\xff\xfc\x18\xff\xfc\x1f" + login},
+		// The numbers of some options are characters a prompt is known by:
+		// 35 is '#'. An option is not text, wherever the device sends it.
+		{name: "an option numbered like a prompt, then a refusal", server: []string{iosAsksUser, iosAsksPassword, "\xff\xfd\x23\r\n% Login invalid\r\n\r\nUsername: "},
+			sent: login + "\xff\xfc\x23"},
 
 		{name: "refused by the local user database", server: []string{iosAsksUser, iosAsksPassword, "\r\n% Login invalid\r\n\r\nUsername: "}, sent: login},
 		{name: "refused by AAA", server: []string{iosAsksUser, iosAsksPassword, "\r\n% Authentication failed\r\n\r\nUsername: "}, sent: login},
 		{name: "refused for the last time", server: []string{iosAsksUser, iosAsksPassword, "\r\n% Bad passwords\r\n" + hangsUp}, sent: login},
 		// IOS answers a wrong line password by asking again, and says nothing
-		// else before the third miss. The handler does not take that for a
-		// refusal: it waits on, and the attempt ends as an error when the
-		// device or its own timeout cuts it short. Pinned as-is.
-		{name: "asked for the line password again", server: []string{iosBanner + "Password: ", "\r\nPassword: " + givesUpWaiting}, wantErr: "EOF", sent: "secret\r\n"},
-		// CiscoEnableHandler reads this as a refused login. Pinned as-is.
-		{name: "not authorized", server: []string{iosAsksUser, iosAsksPassword, "\r\n% Authorization failed.\r\n" + hangsUp}, wantErr: "EOF", sent: login},
+		// else before the third miss.
+		{name: "asked for the line password again", server: []string{iosBanner + "Password: ", "\r\nPassword: " + givesUpWaiting}, sent: "secret\r\n"},
+		// AAA took the password and then would not authorize a session,
+		// which it says to no wrong password.
+		{name: "right password, no session authorized", server: []string{iosAsksUser, iosAsksPassword, "\r\n% Authorization failed.\r\n" + hangsUp}, want: true, sent: login},
 
 		{name: "another service on the port", server: []string{"SSH-2.0-OpenSSH_9.6\r\n" + hangsUp}, wantErr: "EOF", sent: ""},
 		{name: "hung up on at once", server: []string{hangsUp}, wantErr: "EOF", sent: ""},
@@ -314,31 +329,31 @@ func TestCiscoEnableHandlerLogsInAsTheUserAndTriesTheEnableSecret(t *testing.T) 
 	// A device that has let the user in and asks for the enable secret.
 	asksSecret := []string{iosAsksUser, iosAsksPassword, "\r\nRouter>", "Password: "}
 
+	shortTelnetQuiet(t)
 	runTextCases(t, CiscoEnableHandler, 0, []textCase{
 		{name: "secret accepted", server: append(asksSecret, "\r\nRouter#"), want: true, sent: enable},
+		// A line that asks for no login still has its enable secret.
+		{name: "no login, secret accepted", server: []string{"\r\nRouter>", "Password: ", "\r\nRouter#"}, want: true, sent: "enable\r\nsecret\r\n"},
+		{name: "no login, secret refused", server: []string{"\r\nRouter>", "Password: ", "\r\nPassword: " + givesUpWaiting}, sent: "enable\r\nsecret\r\n"},
 		{name: "line password only", server: []string{iosBanner + "Password: ", "\r\nRouter>", "Password: ", "\r\nRouter#"}, want: true, sent: "alice\r\nenable\r\nsecret\r\n"},
 
 		{name: "secret refused by AAA", server: append(asksSecret, "\r\n% Access denied\r\n\r\nRouter>"), sent: enable},
 		{name: "secret refused for the last time", server: append(asksSecret, "\r\n% Bad passwords\r\n\r\nRouter>"), sent: enable},
-		// IOS answers a wrong secret by asking again, which the handler does
-		// not take for a refusal: it waits on until the device or its own
-		// timeout ends the attempt. Pinned as-is.
-		{name: "asked for the secret again", server: append(asksSecret, "\r\nPassword: "+givesUpWaiting), wantErr: "EOF", sent: enable},
-		// IOS says this in place of the password prompt. The handler looks for
-		// it after sending a secret, and so never gets that far. Pinned as-is.
-		{name: "no enable password set", server: []string{iosAsksUser, iosAsksPassword, "\r\nRouter>", "\r\n% No password set\r\nRouter>" + givesUpWaiting}, wantErr: "EOF", sent: login + "enable\r\n"},
+		// IOS answers a wrong secret by asking again.
+		{name: "asked for the secret again", server: append(asksSecret, "\r\nPassword: "+givesUpWaiting), sent: enable},
+		// IOS says this in place of the password prompt: there is no secret
+		// to find on the device.
+		{name: "no enable password set", server: []string{iosAsksUser, iosAsksPassword, "\r\nRouter>", "\r\n% No password set\r\nRouter>" + givesUpWaiting}, wantErr: "the device has no enable secret set (nothing to test)", sent: login + "enable\r\n"},
 
-		// The login was refused, so the secret was never tried. The handler
-		// reports that as the secret being wrong. Pinned as-is.
+		// The login was refused, so no secret was put to the device under
+		// this name. That is no hit, and the console says why
+		// (TestCiscoEnableHandlerSaysWhyNoSecretWasTried).
 		{name: "login refused by the local user database", server: []string{iosAsksUser, iosAsksPassword, "\r\n% Login invalid\r\n\r\nUsername: "}, sent: login},
 		{name: "login refused by AAA", server: []string{iosAsksUser, iosAsksPassword, "\r\n% Authentication failed\r\n\r\nUsername: "}, sent: login},
-		// The two handlers know a refused login by different words: this one
-		// by "invalid" and "failed", CiscoHandler by IOS's full phrases. So
-		// each takes for a refusal something the other does not. Pinned as-is.
 		{name: "login not authorized", server: []string{iosAsksUser, iosAsksPassword, "\r\n% Authorization failed.\r\n" + hangsUp}, sent: login},
-		{name: "login refused for the last time", server: []string{iosAsksUser, iosAsksPassword, "\r\n% Bad passwords\r\n" + hangsUp}, wantErr: "EOF", sent: login},
+		{name: "login refused for the last time", server: []string{iosAsksUser, iosAsksPassword, "\r\n% Bad passwords\r\n" + hangsUp}, sent: login},
 		// Nobody asks a user who is privileged already for a secret.
-		{name: "privileged straight after login", server: []string{iosAsksUser, iosAsksPassword, "\r\nRouter#", "\r\nRouter#" + givesUpWaiting}, wantErr: "EOF", sent: login + "enable\r\n"},
+		{name: "privileged straight after login", server: []string{iosAsksUser, iosAsksPassword, "\r\nRouter#" + givesUpWaiting}, sent: login},
 
 		{name: "another service on the port", server: []string{"SSH-2.0-OpenSSH_9.6\r\n" + hangsUp}, wantErr: "EOF", sent: ""},
 		{name: "hung up on at once", server: []string{hangsUp}, wantErr: "EOF", sent: ""},
@@ -347,6 +362,231 @@ func TestCiscoEnableHandlerLogsInAsTheUserAndTriesTheEnableSecret(t *testing.T) 
 		{name: "hung up on after enable", server: []string{iosAsksUser, iosAsksPassword, "\r\nRouter>", hangsUp}, wantErr: "EOF", sent: login + "enable\r\n"},
 		{name: "hung up on after the secret", server: append(asksSecret, hangsUp), wantErr: "EOF", sent: enable},
 	})
+}
+
+// TestCiscoNoPasswordHandlerFindsALineThatLetsAnybodyIn: the check reports a
+// line that asks for no login, and one that takes an empty name and password.
+func TestCiscoNoPasswordHandlerFindsALineThatLetsAnybodyIn(t *testing.T) {
+	shortTelnetQuiet(t)
+	cases := []textCase{
+		{name: "a session without a login", server: []string{"\r\nRouter>"}, want: true, sent: ""},
+		{name: "a privileged session without a login", server: []string{"\r\nRouter#"}, want: true, sent: ""},
+		{name: "an empty name and password let in", server: []string{iosAsksUser, iosAsksPassword, "\r\nRouter>"}, want: true, sent: "\r\n\r\n"},
+		{name: "an empty name and password refused", server: []string{iosAsksUser, iosAsksPassword, "\r\n% Login invalid\r\n\r\nUsername: "}, sent: "\r\n\r\n"},
+		{name: "an empty line password refused", server: []string{iosBanner + "Password: ", "\r\nPassword: " + givesUpWaiting}, sent: "\r\n"},
+		{name: "hung up on at once", server: []string{hangsUp}, wantErr: "EOF", sent: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			target, sent := serveText(t, false, func(p *textPeer) { converse(p, tc.server...) })
+
+			ok, err := textAttemptAs(t, CiscoNoPasswordHandler, target, "", "", textTimeout)
+			wantVerdict(t, ok, err, tc.want, tc.wantErr)
+			wantSent(t, sent, tc.sent)
+		})
+	}
+}
+
+// TestCiscoHandlerSaysOnceThatALineAsksForNoLogin: the error alone shows in
+// debug mode only.
+func TestCiscoHandlerSaysOnceThatALineAsksForNoLogin(t *testing.T) {
+	shortTelnetQuiet(t)
+	warned.Clear()
+	log := captureLog(t)
+	target, _ := serveText(t, false, func(p *textPeer) { p.say("\r\nRouter>") })
+
+	for range 2 {
+		ok, err := textAttempt(t, CiscoHandler, target)
+		wantVerdict(t, ok, err, false, "nothing to test")
+		if !errors.Is(err, ErrNothingToTest) {
+			t.Errorf("the error does not say that there is nothing to test: %v", err)
+		}
+	}
+	if got := strings.Count(log.String(), "gives a session without a login"); got != 1 {
+		t.Errorf("the console says so %d time(s), want once: %q", got, log)
+	}
+}
+
+// TestCiscoHandlerSaysWhatAHitWithoutASessionIsWorth: the password is right
+// and the device still gives no session. The finding is reported with the
+// reason next to it.
+func TestCiscoHandlerSaysWhatAHitWithoutASessionIsWorth(t *testing.T) {
+	log := captureLog(t)
+	target, _ := serveText(t, false, func(p *textPeer) {
+		converse(p, iosAsksUser, iosAsksPassword, "\r\n% Authorization failed.\r\n"+hangsUp)
+	})
+
+	ok, err := textAttempt(t, CiscoHandler, target)
+	wantVerdict(t, ok, err, true, "")
+	if want := "alice's password is correct, but the account is not authorized for a session"; !strings.Contains(log.String(), want) {
+		t.Errorf("the console says %q, want it to hold %q", log, want)
+	}
+}
+
+// TestCiscoEnableHandlerSaysWhyNoSecretWasTried: a name the device does not
+// let in gets no secret tried, which reads like every secret being wrong
+// unless the operator is told, once for the name.
+func TestCiscoEnableHandlerSaysWhyNoSecretWasTried(t *testing.T) {
+	warned.Clear()
+	log := captureLog(t)
+	target, _ := serveText(t, false, func(p *textPeer) {
+		converse(p, iosAsksUser, iosAsksPassword, "\r\n% Login invalid\r\n\r\nUsername: ")
+	})
+
+	for range 2 {
+		ok, err := textAttempt(t, CiscoEnableHandler, target)
+		wantVerdict(t, ok, err, false, "")
+	}
+	if got := strings.Count(log.String(), "does not let alice in with the user name for a password"); got != 1 {
+		t.Errorf("the console explains %d time(s), want once: %q", got, log)
+	}
+}
+
+// TestTelnetHandlerLogsInAndReadsTheVerdict: a Unix login over Telnet, in the
+// words of BusyBox and of util-linux.
+func TestTelnetHandlerLogsInAndReadsTheVerdict(t *testing.T) {
+	const (
+		asksName     = "\r\nhost login: "
+		asksPassword = "Password: "
+		login        = "alice\r\nsecret\r\n"
+	)
+
+	runTextCases(t, TelnetHandler, 0, []textCase{
+		{name: "let in", server: []string{asksName, asksPassword, "\r\nWelcome to Alpine!\r\n\r\nhost:~$ "}, want: true, sent: login},
+		{name: "let in as root", server: []string{asksName, asksPassword, "\r\nhost:~# "}, want: true, sent: login},
+		{name: "refused", server: []string{asksName, asksPassword, "\r\nLogin incorrect\r\nhost login: "}, sent: login},
+		// BusyBox turns a locked account down without asking for a password.
+		{name: "refused without a password prompt", server: []string{asksName, "\r\nLogin incorrect\r\nhost login: "}, sent: "alice\r\n"},
+		// An account without a password is in after its name.
+		{name: "let in without a password", server: []string{asksName, "alice\r\nhost:~$ "}, want: true, sent: "alice\r\n"},
+		// Red Hat's login tells a user it has let in about the failed logons
+		// before. "failed" in that is no refusal: on a host under a wordlist
+		// it is what every successful logon begins with.
+		{name: "let in, and told of failed logons before", server: []string{asksName, asksPassword,
+			"\r\nLast failed login: Tue Dec  8 13:02:11 UTC 2026 from 10.0.0.9 on pts/0\r\nThere were 9 failed login attempts since the last successful login.\r\nLast login: Tue Dec  8 12:00:01 2026 from 10.0.0.7\r\n[alice@host ~]$ "},
+			want: true, sent: login},
+		// The server opens with option negotiation, as BusyBox telnetd does:
+		// DO ECHO, DO NAWS, WILL ECHO, WILL SUPPRESS-GO-AHEAD. Every DO is
+		// declined and the two offers are taken up.
+		{name: "option negotiation first", server: []string{"\xff\xfd\x01\xff\xfd\x1f\xff\xfb\x01\xff\xfb\x03" + asksName, asksPassword, "\r\nhost:~$ "}, want: true,
+			sent: "\xff\xfc\x01\xff\xfc\x1f\xff\xfd\x01\xff\xfd\x03" + login},
+		// An option's number is not text: 36 is '$', and DO NEW-ENVIRON is
+		// what a Linux telnetd asks for.
+		{name: "an option numbered like a prompt, then a refusal", server: []string{asksName, asksPassword, "\xff\xfd\x24\r\nLogin incorrect\r\nhost login: "},
+			sent: login + "\xff\xfc\x24"},
+
+		// A daemon started with a shell for a login program, as on many an
+		// embedded device, asks nobody for anything. There is no credential
+		// to find on it, and that is not the same as no answer.
+		{name: "a shell without a login", server: []string{"\r\nBusyBox v1.36.1 built-in shell (ash)\r\n\r\n/ # "}, wantErr: "hands out a shell without a login (nothing to test)", sent: ""},
+
+		{name: "another service on the port", server: []string{"SSH-2.0-OpenSSH_9.6\r\n" + hangsUp}, wantErr: "EOF", sent: ""},
+		{name: "hung up on after the name", server: []string{asksName, hangsUp}, wantErr: "EOF", sent: "alice\r\n"},
+		{name: "hung up on after the password", server: []string{asksName, asksPassword, hangsUp}, wantErr: "EOF", sent: login},
+	})
+}
+
+// shortTelnetQuiet shortens, for one test, how long a Telnet server may say
+// nothing before a handler takes it to be waiting for the client.
+func shortTelnetQuiet(t *testing.T) {
+	t.Helper()
+	quiet := telnetQuiet
+	telnetQuiet = 60 * time.Millisecond
+	t.Cleanup(func() { telnetQuiet = quiet })
+}
+
+// TestTelnetHandlerWaitsForALoginThatIsSlowToCome: a server that pauses
+// after its banner, as one does that looks the client's address up first, is
+// not a shell for having gone quiet, whatever the banner is drawn with.
+func TestTelnetHandlerWaitsForALoginThatIsSlowToCome(t *testing.T) {
+	shortTelnetQuiet(t)
+	target, sent := serveText(t, false, func(p *textPeer) {
+		p.say("################\r\n# Authorized use only >>\r\n################\r\n")
+		time.Sleep(4 * telnetQuiet)
+		converse(p, "host login: ", "Password: ", "\r\nhost:~$ ")
+	})
+
+	ok, err := textAttempt(t, TelnetHandler, target)
+	wantVerdict(t, ok, err, true, "")
+	wantSent(t, sent, "alice\r\nsecret\r\n")
+}
+
+// TestTelnetHandlerSaysOnceThatAServerAsksForNoLogin: the error alone shows
+// in debug mode only, and a run that found nothing would read as "nothing to
+// find" on a host that gives a shell to whoever connects.
+func TestTelnetHandlerSaysOnceThatAServerAsksForNoLogin(t *testing.T) {
+	shortTelnetQuiet(t)
+	warned.Clear()
+	log := captureLog(t)
+	target, _ := serveText(t, false, func(p *textPeer) { p.say("\r\n/ # ") })
+
+	for range 2 {
+		ok, err := textAttempt(t, TelnetHandler, target)
+		wantVerdict(t, ok, err, false, "nothing to test")
+		if !errors.Is(err, ErrNothingToTest) {
+			t.Errorf("the error does not say that there is nothing to test: %v", err)
+		}
+	}
+	if got := strings.Count(log.String(), "hands out a shell without a login"); got != 1 {
+		t.Errorf("the console says so %d time(s), want once: %q", got, log)
+	}
+}
+
+// TestTelnetHandlerReportsAnAccountWithoutAPasswordOnce: the server lets such
+// an account in whatever password is on trial, since it never asks for one.
+// One finding says that; one for every password of the list says it a
+// thousand times over, each time with a password that is not the account's.
+func TestTelnetHandlerReportsAnAccountWithoutAPasswordOnce(t *testing.T) {
+	log := captureLog(t)
+	target, sent := serveText(t, false, func(p *textPeer) {
+		converse(p, "\r\nhost login: ", "alice\r\nhost:~$ ")
+	})
+
+	ok, err := textAttemptAs(t, TelnetHandler, target, "alice", "secret", textTimeout)
+	wantVerdict(t, ok, err, true, "")
+	ok, err = textAttemptAs(t, TelnetHandler, target, "alice", "another", textTimeout)
+	wantVerdict(t, ok, err, false, "")
+
+	// The second password was not sent anywhere: there was nothing to ask.
+	wantSent(t, sent, "alice\r\n")
+	if got := strings.Count(log.String(), "alice is let in without a password"); got != 1 {
+		t.Errorf("the console says so %d time(s), want once: %q", got, log)
+	}
+}
+
+// TestTelnetNoPasswordHandlerTellsAShellFromALogin: the check reports a
+// service that hands out a shell to whoever connects. A shell is known by
+// its prompt at the end of what the server says before it waits; the
+// characters of a prompt in a banner are no shell.
+func TestTelnetNoPasswordHandlerTellsAShellFromALogin(t *testing.T) {
+	shortTelnetQuiet(t)
+	runTextCases(t, TelnetNoPasswordHandler, 0, []textCase{
+		{name: "a shell at once", server: []string{"\r\nBusyBox v1.36.1 built-in shell (ash)\r\n\r\n/ # "}, want: true, sent: ""},
+		{name: "a shell with a prompt in colour", server: []string{"\x1b]0;root@host: ~\x07\x1b[1;32mroot@host\x1b[0m:\x1b[1;34m~\x1b[0m# \x1b[0m"}, want: true, sent: ""},
+		{name: "a login prompt", server: []string{"\r\nhost login: " + givesUpWaiting}, sent: ""},
+		{name: "a password prompt", server: []string{"\r\nPassword: " + givesUpWaiting}, sent: ""},
+		{name: "a banner drawn with the characters of a prompt, then a login prompt", server: []string{"#####\r\n$ Authorized use only >>\r\n#####\r\nhost login: " + givesUpWaiting}, sent: ""},
+		// DO NEW-ENVIRON is not a shell prompt for being numbered 36.
+		{name: "an option numbered like a prompt, then a login prompt", server: []string{"\xff\xfd\x24\r\nhost login: " + givesUpWaiting}, sent: "\xff\xfc\x24"},
+		// A prompt, and then nobody there: that is no shell to report.
+		{name: "a prompt from a server that hangs up", server: []string{"\r\n/ # " + hangsUp}, wantErr: "EOF", sent: ""},
+		{name: "hung up on at once", server: []string{hangsUp}, wantErr: "EOF", sent: ""},
+	})
+}
+
+// TestTelnetNoPasswordHandlerDoesNotTakeAnUnknownLoginPromptForAShell: some
+// devices ask for the name with a prompt that ends like a shell's. Nothing
+// is reported on the strength of that, and nothing is concluded either.
+func TestTelnetNoPasswordHandlerDoesNotTakeAnUnknownLoginPromptForAShell(t *testing.T) {
+	shortTelnetQuiet(t)
+	for _, prompt := range []string{"Username> ", "Enter password> ", "Login# "} {
+		t.Run(prompt, func(t *testing.T) {
+			target, _ := serveText(t, false, func(p *textPeer) { p.say("\r\nTerminal server\r\n\r\n" + prompt) })
+
+			ok, err := textAttemptAs(t, TelnetNoPasswordHandler, target, "", "", 400*time.Millisecond)
+			wantVerdict(t, ok, err, false, "timeout")
+		})
+	}
 }
 
 // TestCiscoHandlersSpeakPlaintextWhateverTheTargetSays: the scanner marks
@@ -379,6 +619,7 @@ const (
 	ftpGreeting    = "220 (vsFTPd 3.0.5)\r\n"
 	ftpAsksForPass = "331 Please specify the password.\r\n"
 	ftpLetsIn      = "230 Login successful.\r\n"
+	ftpGoodbye     = "221 Goodbye.\r\n"
 )
 
 func TestFTPHandlerLogsOnAndReadsTheVerdict(t *testing.T) {
@@ -386,26 +627,90 @@ func TestFTPHandlerLogsOnAndReadsTheVerdict(t *testing.T) {
 		user  = "USER alice\r\n"
 		logon = user + "PASS secret\r\n"
 		quit  = "QUIT\r\n"
-		// What the client library asks a server that has let it in.
-		settingUp = "FEAT\r\nTYPE I\r\nOPTS UTF8 ON\r\n"
 	)
-	features := "211-Features:\r\n EPSV\r\n UTF8\r\n211 End\r\n"
-	binary := "200 Switching to Binary mode.\r\n"
-	utf8 := "200 Always in UTF8 mode.\r\n"
 
 	runTextCases(t, FTPHandler, 0, []textCase{
-		{name: "accepted", server: []string{ftpGreeting, ftpAsksForPass, ftpLetsIn, features, binary, utf8, "221 Goodbye.\r\n" + hangsUp}, want: true, sent: logon + settingUp + quit},
-		{name: "password refused", server: []string{ftpGreeting, ftpAsksForPass, "530 Login incorrect.\r\n", "221 Goodbye.\r\n" + hangsUp}, sent: logon + quit},
-		{name: "user name refused", server: []string{ftpGreeting, "530 Permission denied.\r\n", "221 Goodbye.\r\n" + hangsUp}, sent: user + quit},
+		{name: "accepted", server: []string{ftpGreeting, ftpAsksForPass, ftpLetsIn, ftpGoodbye + hangsUp}, want: true, sent: logon + quit},
+		{name: "accepted after a greeting of several lines", server: []string{"220-Welcome to Pure-FTPd [privsep] [TLS]\r\n220-You are user number 1 of 5 allowed.\r\n220 You will be disconnected after 15 minutes of inactivity.\r\n", ftpAsksForPass, ftpLetsIn, ftpGoodbye + hangsUp}, want: true, sent: logon + quit},
+		// The password was right and the server said so. What it thinks of
+		// anything the client might ask for next has no bearing on that.
+		{name: "accepted by a server that goes on to refuse everything", server: []string{ftpGreeting, ftpAsksForPass, ftpLetsIn, "500 Unknown command.\r\n" + hangsUp}, want: true, sent: logon + quit},
+		{name: "let in on the user name alone", server: []string{ftpGreeting, ftpLetsIn, ftpGoodbye + hangsUp}, want: true, sent: user + quit},
+		// IIS says this to an account whose password was right and whose
+		// directory it cannot open.
+		{name: "right password, no home directory", server: []string{ftpGreeting, ftpAsksForPass, "530 User cannot log in, home directory inaccessible.\r\n", ftpGoodbye + hangsUp}, want: true, sent: logon + quit},
+		// RFC 959: the password is taken, and an account is asked for next.
+		{name: "right password, account wanted too", server: []string{ftpGreeting, ftpAsksForPass, "332 Need account for login.\r\n", ftpGoodbye + hangsUp}, want: true, sent: logon + quit},
+
+		{name: "password refused", server: []string{ftpGreeting, ftpAsksForPass, "530 Login incorrect.\r\n", ftpGoodbye + hangsUp}, sent: logon + quit},
+		{name: "password refused with 430", server: []string{ftpGreeting, ftpAsksForPass, "430 Invalid username or password\r\n", ftpGoodbye + hangsUp}, sent: logon + quit},
+		{name: "user name refused", server: []string{ftpGreeting, "530 Permission denied.\r\n", ftpGoodbye + hangsUp}, sent: user + quit},
+
+		// The server is turning the client away, whatever it sends.
+		{name: "turned away after the password", server: []string{ftpGreeting, ftpAsksForPass, "421 Too many connections from your IP address.\r\n" + hangsUp}, wantErr: "421", sent: logon},
+		{name: "turned away after the user name", server: []string{ftpGreeting, "421 Service not available, closing control connection.\r\n" + hangsUp}, wantErr: "421", sent: user},
+		{name: "turned away at once", server: []string{"421 There are too many connections from your internet address.\r\n" + hangsUp}, wantErr: "421", sent: ""},
+		{name: "a reply that is no verdict", server: []string{ftpGreeting, ftpAsksForPass, "451 Requested action aborted: local error in processing.\r\n" + hangsUp}, wantErr: "451", sent: logon},
 
 		// No answer to the password is no verdict on it.
 		{name: "hung up on after the password", server: []string{ftpGreeting, ftpAsksForPass, hangsUp}, wantErr: "EOF", sent: logon},
 		{name: "hung up on after the user name", server: []string{ftpGreeting, hangsUp}, wantErr: "EOF", sent: user},
-
-		{name: "client turned away", server: []string{"421 There are too many connections from your internet address.\r\n" + hangsUp}, wantErr: "421", sent: ""},
 		{name: "another service on the port", server: []string{"SSH-2.0-OpenSSH_9.6\r\n" + hangsUp}, wantErr: "EOF", sent: ""},
 		{name: "hung up on at once", server: []string{hangsUp}, wantErr: "EOF", sent: ""},
 	})
+}
+
+// TestFTPHandlerLogsOnInsideTLSWhenTheTargetTakesIt: a target marked for
+// encryption is asked to switch to TLS before the logon, on the same
+// connection, the way FTP does it.
+func TestFTPHandlerLogsOnInsideTLSWhenTheTargetTakesIt(t *testing.T) {
+	cases := []struct {
+		name    string
+		answer  string // to AUTH TLS
+		want    bool
+		wantErr string
+		sent    string
+	}{
+		{"a server that takes TLS", "234 AUTH TLS OK.\r\n", true, "", "AUTH TLS\r\n[TLS 1.0+]USER alice\r\nPASS secret\r\nQUIT\r\n"},
+		// The scanner asks again in plaintext after an error.
+		{"a server that does not", "500 Unknown command.\r\n", false, "500", "AUTH TLS\r\n"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			target, sent := serveText(t, false, func(p *textPeer) {
+				p.say(ftpGreeting)
+				p.hear()
+				if !strings.HasPrefix(tc.answer, "234") {
+					p.say(tc.answer + hangsUp)
+					return
+				}
+				p.say(tc.answer)
+				if p.secure() {
+					p.hear()
+					converse(p, ftpAsksForPass, ftpLetsIn, ftpGoodbye+hangsUp)
+				}
+			})
+			target.Encryption = true
+
+			ok, err := textAttempt(t, FTPHandler, target)
+			wantVerdict(t, ok, err, tc.want, tc.wantErr)
+			wantSent(t, sent, tc.sent)
+		})
+	}
+}
+
+// TestFTPHandlerSendsNoCredentialThatWouldBeACommand: a line break in a user
+// name or password would end the command and start another. No account has
+// one, and nothing is sent.
+func TestFTPHandlerSendsNoCredentialThatWouldBeACommand(t *testing.T) {
+	target, sent := serveText(t, false, func(p *textPeer) { converse(p, ftpGreeting, ftpAsksForPass, ftpLetsIn) })
+
+	for _, credential := range []Credential{{Username: "alice\r\nDELE notes.txt", Password: "secret"}, {Username: "alice", Password: "secret\nSITE CHMOD 777 ."}} {
+		ok, err := textAttemptAs(t, FTPHandler, target, credential.Username, credential.Password, textTimeout)
+		wantVerdict(t, ok, err, false, "")
+	}
+	wantSent(t, sent)
 }
 
 // TestFTPHandlerGivesUpOnAServerThatGoesQuiet: the timeout bounds the whole
@@ -442,13 +747,15 @@ func TestNNTPHandlerSendsAuthinfoAndReadsTheVerdict(t *testing.T) {
 		{name: "password refused", server: []string{newsGreeting, newsAsksForPass, "481 Authentication failed\r\n"}, sent: both},
 		{name: "user name refused", server: []string{newsGreeting, "481 Authentication failed\r\n"}, sent: user},
 		// RFC 4643, 2.3: a server that needs no password answers the user
-		// name with 281, and the client is in. The handler calls that a
-		// refusal. Pinned as-is.
-		{name: "accepted on the user name alone", server: []string{newsGreeting, "281 Authentication accepted\r\n"}, sent: user},
+		// name with 281, and the client is in.
+		{name: "accepted on the user name alone", server: []string{newsGreeting, "281 Authentication accepted\r\n"}, want: true, sent: user},
 		// The server will not look at a password sent in the clear, which
-		// says nothing about this one. The handler calls that a refusal too.
-		// Pinned as-is.
-		{name: "encryption demanded first", server: []string{newsGreeting, "483 Encryption or stronger authentication required\r\n"}, sent: user},
+		// says nothing about this one.
+		{name: "encryption demanded first", server: []string{newsGreeting, "483 Encryption or stronger authentication required\r\n"}, wantErr: "nntp: the server wants encryption before a logon", sent: user},
+		{name: "encryption demanded for the password", server: []string{newsGreeting, newsAsksForPass, "483 Encryption or stronger authentication required\r\n"}, wantErr: "nntp: the server wants encryption before a logon", sent: both},
+		// Not a word on the credential.
+		{name: "commands out of sequence", server: []string{newsGreeting, newsAsksForPass, "482 Authentication commands issued out of sequence\r\n"}, wantErr: "482", sent: both},
+		{name: "no logon at this server", server: []string{newsGreeting, "502 Command unavailable\r\n"}, wantErr: "502", sent: user},
 
 		{name: "client turned away", server: []string{newsTurnsAway + hangsUp}, wantErr: `unexpected NNTP greeting: "502 You have no permission to talk.  Goodbye."`, sent: ""},
 		{name: "another service on the port", server: []string{"SSH-2.0-OpenSSH_9.6\r\n" + hangsUp}, wantErr: `unexpected NNTP greeting: "SSH-2.0-OpenSSH_9.6"`, sent: ""},
@@ -681,6 +988,7 @@ type fakeSMTP struct {
 	plain      string // the verdict on AUTH PLAIN
 	loginOpens string // the first answer to AUTH LOGIN, if not the prompt for a user name
 	login      string // the verdict on AUTH LOGIN
+	userPrompt string // what the server asks for a user name with, if not "Username:"
 }
 
 const (
@@ -724,6 +1032,12 @@ func (s fakeSMTP) answer(p *textPeer, command string) string {
 		return cmp.Or(s.plain, smtpRefuses)
 	case command == "AUTH LOGIN\r\n":
 		return s.loginVerdict(p)
+	case command == "AUTH CRAM-MD5\r\n":
+		p.say("334 " + b64(smtpChallenge) + "\r\n")
+		if p.hear() == smtpCRAMAnswer("alice", "secret") {
+			return smtpAccepts
+		}
+		return smtpRefuses
 	case command == "QUIT\r\n":
 		return "221 2.0.0 Bye\r\n"
 	}
@@ -733,7 +1047,7 @@ func (s fakeSMTP) answer(p *textPeer, command string) string {
 // loginVerdict plays the two prompts of AUTH LOGIN and returns the server's
 // last word on the exchange.
 func (s fakeSMTP) loginVerdict(p *textPeer) string {
-	first := cmp.Or(s.loginOpens, "334 "+b64("Username:")+"\r\n")
+	first := cmp.Or(s.loginOpens, "334 "+b64(cmp.Or(s.userPrompt, "Username:"))+"\r\n")
 	for _, prompt := range []string{first, "334 " + b64("Password:") + "\r\n"} {
 		if !strings.HasPrefix(prompt, "334 ") {
 			return prompt
@@ -761,11 +1075,27 @@ var (
 	smtpLogin = "AUTH LOGIN\r\n" + b64("alice") + "\r\n" + b64("secret") + "\r\n"
 )
 
-// TestSMTPHandlerTriesPlainThenLoginOnAFreshConnection covers a server on
-// loopback, which net/smtp trusts with a PLAIN password in the clear. Any
-// other host gets one only inside TLS; without TLS the first connection ends
-// before AUTH, and LOGIN on the second is all the server sees.
-func TestSMTPHandlerTriesPlainThenLoginOnAFreshConnection(t *testing.T) {
+// smtpChallenge is what the fake server challenges a CRAM-MD5 client with,
+// and smtpCRAMAnswer the line that answers it for an account: the user name
+// and the challenge's HMAC-MD5 under the password, in hex (RFC 2195).
+const smtpChallenge = "<1896.697170952@mail.example.test>"
+
+func smtpCRAMAnswer(username, password string) string {
+	mac := hmac.New(md5.New, []byte(password))
+	mac.Write([]byte(smtpChallenge))
+	return b64(username+" "+hex.EncodeToString(mac.Sum(nil))) + "\r\n"
+}
+
+const (
+	smtpOffersLogin = "250-mail.example.test\r\n250 AUTH LOGIN\r\n"
+	smtpOffersCRAM  = "250-mail.example.test\r\n250 AUTH CRAM-MD5\r\n"
+)
+
+// TestSMTPHandlerLogsOnWithAMechanismTheServerOffers: the server says in its
+// answer to EHLO how a client may log on, and the handler takes the first of
+// those it speaks. A mechanism the server then turns down as such is no
+// verdict on the password: the next one is tried, on a fresh connection.
+func TestSMTPHandlerLogsOnWithAMechanismTheServerOffers(t *testing.T) {
 	cases := []struct {
 		name    string
 		overTLS bool
@@ -779,22 +1109,40 @@ func TestSMTPHandlerTriesPlainThenLoginOnAFreshConnection(t *testing.T) {
 		// A refusal is final: the password is not tried again with LOGIN.
 		{name: "PLAIN refused", server: fakeSMTP{plain: smtpRefuses},
 			sent: []string{smtpHello + smtpPlain + smtpGivesUp}},
-		{name: "no PLAIN, LOGIN accepted", server: fakeSMTP{plain: smtpNoPlain, login: smtpAccepts}, want: true,
-			sent: []string{smtpHello + smtpPlain + smtpGivesUp, smtpHello + smtpLogin + smtpLeaves}},
-		{name: "no PLAIN, LOGIN refused", server: fakeSMTP{plain: smtpNoPlain, login: smtpRefuses},
-			sent: []string{smtpHello + smtpPlain + smtpGivesUp, smtpHello + smtpLogin + smtpGivesUp}},
-		{name: "neither mechanism", server: fakeSMTP{plain: smtpNoPlain, loginOpens: smtpNoLogin},
-			wantErr: "5.3.3 AUTH mechanism LOGIN not available",
-			sent:    []string{smtpHello + smtpPlain + smtpGivesUp, smtpHello + "AUTH LOGIN\r\n" + smtpGivesUp}},
-		{name: "a LOGIN prompt for neither name nor password", server: fakeSMTP{plain: smtpNoPlain, loginOpens: "334 " + b64("Hello") + "\r\n"},
-			wantErr: `unexpected LOGIN prompt: "Hello"`,
-			sent:    []string{smtpHello + smtpPlain + smtpGivesUp, smtpHello + "AUTH LOGIN\r\n" + smtpGivesUp}},
 
+		// Exchange and other servers offer LOGIN and no PLAIN. PLAIN is not
+		// even tried on them.
+		{name: "LOGIN the only mechanism, accepted", server: fakeSMTP{ehlo: smtpOffersLogin, login: smtpAccepts}, want: true,
+			sent: []string{smtpHello + smtpLogin + smtpLeaves}},
+		{name: "LOGIN the only mechanism, refused", server: fakeSMTP{ehlo: smtpOffersLogin, login: smtpRefuses},
+			sent: []string{smtpHello + smtpLogin + smtpGivesUp}},
+		{name: "LOGIN asked for in another language", server: fakeSMTP{ehlo: smtpOffersLogin, userPrompt: "Benutzername:", login: smtpAccepts}, want: true,
+			sent: []string{smtpHello + smtpLogin + smtpLeaves}},
+		{name: "CRAM-MD5 the only mechanism, accepted", server: fakeSMTP{ehlo: smtpOffersCRAM}, want: true,
+			sent: []string{smtpHello + "AUTH CRAM-MD5\r\n" + smtpCRAMAnswer("alice", "secret") + smtpLeaves}},
+
+		// Offered, and turned down all the same.
+		{name: "PLAIN turned down, LOGIN accepted", server: fakeSMTP{plain: smtpNoPlain, login: smtpAccepts}, want: true,
+			sent: []string{smtpHello + smtpPlain + smtpGivesUp, smtpHello + smtpLogin + smtpLeaves}},
+		{name: "PLAIN turned down, LOGIN refused", server: fakeSMTP{plain: smtpNoPlain, login: smtpRefuses},
+			sent: []string{smtpHello + smtpPlain + smtpGivesUp, smtpHello + smtpLogin + smtpGivesUp}},
+		{name: "both turned down", server: fakeSMTP{plain: smtpNoPlain, loginOpens: smtpNoLogin},
+			wantErr: "5.3.3 AUTH mechanism LOGIN not available",
+			sent:    []string{smtpHello + smtpPlain + smtpGivesUp, smtpHello + "AUTH LOGIN\r\n" + smtpGivesUp, smtpHello + smtpLeaves}},
+		// Nothing of what the module speaks.
+		{name: "only mechanisms the module does not speak", server: fakeSMTP{ehlo: "250-mail.example.test\r\n250 AUTH NTLM GSSAPI XOAUTH2\r\n"},
+			wantErr: "smtp: the server offers NTLM, GSSAPI, XOAUTH2 for a logon, and this module speaks PLAIN, LOGIN, CRAM-MD5 (nothing to test)",
+			sent:    []string{smtpHello + smtpLeaves}},
+		{name: "mechanisms named the old way", server: fakeSMTP{ehlo: "250-mail.example.test\r\n250 AUTH=LOGIN\r\n", login: smtpAccepts}, want: true,
+			sent: []string{smtpHello + smtpLogin + smtpLeaves}},
+
+		// A server greeted with HELO names no mechanisms; PLAIN and LOGIN
+		// are tried on it unasked.
 		{name: "EHLO not understood", server: fakeSMTP{ehlo: smtpNotACommand, plain: smtpAccepts}, want: true,
 			sent: []string{smtpHello + "HELO localhost\r\n" + smtpPlain + smtpLeaves}},
 		{name: "neither EHLO nor HELO understood", server: fakeSMTP{ehlo: smtpNotACommand, helo: smtpNotACommand},
 			wantErr: "5.5.2 Error: command not recognized",
-			sent:    []string{smtpHello + "HELO localhost\r\n" + smtpLeaves, smtpHello + "HELO localhost\r\n" + smtpLeaves}},
+			sent:    []string{smtpHello + "HELO localhost\r\n"}},
 
 		// The greeting is not a reply to AUTH: whatever its wording, it is
 		// never read as a verdict on the password.
@@ -804,28 +1152,24 @@ func TestSMTPHandlerTriesPlainThenLoginOnAFreshConnection(t *testing.T) {
 			wantErr: "EOF", sent: []string{""}},
 		{name: "hung up on at once", server: fakeSMTP{greeting: hangsUp},
 			wantErr: "EOF", sent: []string{""}},
-		{name: "hung up on during AUTH", server: fakeSMTP{plain: hangsUp, loginOpens: hangsUp},
-			wantErr: "EOF", sent: []string{smtpHello + smtpPlain, smtpHello + "AUTH LOGIN\r\n"}},
+		{name: "hung up on during AUTH", server: fakeSMTP{plain: hangsUp},
+			wantErr: "EOF", sent: []string{smtpHello + smtpPlain}},
 
-		// A plaintext connection moves to TLS where the server offers it. The
-		// handshake offers TLS 1.2 and up, not the older versions the
-		// scanner's own TLS settings allow everywhere else. Pinned as-is.
+		// A plaintext connection moves to TLS where the server offers it,
+		// with the scanner's own TLS settings.
 		{name: "STARTTLS offered", server: fakeSMTP{ehlo: smtpWithStartTLS, startTLS: smtpTLSGoAhead, plain: smtpAccepts}, want: true,
-			sent: []string{smtpHello + "STARTTLS\r\n" + "[TLS 1.2+]" + smtpHello + smtpPlain + smtpLeaves}},
+			sent: []string{smtpHello + "STARTTLS\r\n" + "[TLS 1.0+]" + smtpHello + smtpPlain + smtpLeaves}},
 		// The password goes out in the clear if the upgrade does not happen.
 		{name: "STARTTLS offered and then refused", server: fakeSMTP{ehlo: smtpWithStartTLS, startTLS: "454 4.7.0 TLS not available due to local problem\r\n", plain: smtpAccepts}, want: true,
 			sent: []string{smtpHello + "STARTTLS\r\n" + smtpPlain + smtpLeaves}},
-		{name: "STARTTLS offered, LOGIN after PLAIN", server: fakeSMTP{ehlo: smtpWithStartTLS, startTLS: smtpTLSGoAhead, plain: smtpNoPlain, login: smtpAccepts}, want: true,
-			sent: []string{smtpHello + "STARTTLS\r\n" + "[TLS 1.2+]" + smtpHello + smtpPlain + smtpGivesUp, smtpHello + "STARTTLS\r\n" + "[TLS 1.2+]" + smtpHello + smtpLogin + smtpLeaves}},
 		// Inside TLS already, an offer of STARTTLS is not taken up.
 		{name: "TLS from the first byte", overTLS: true, server: fakeSMTP{ehlo: smtpWithStartTLS, plain: smtpAccepts}, want: true,
 			sent: []string{"[TLS 1.0+]" + smtpHello + smtpPlain + smtpLeaves}},
-		{name: "TLS from the first byte, LOGIN after PLAIN", overTLS: true, server: fakeSMTP{ehlo: smtpWithStartTLS, plain: smtpNoPlain, login: smtpAccepts}, want: true,
-			sent: []string{"[TLS 1.0+]" + smtpHello + smtpPlain + smtpGivesUp, "[TLS 1.0+]" + smtpHello + smtpLogin + smtpLeaves}},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			warned.Clear()
 			target, sent := serveText(t, tc.overTLS, tc.server.serve)
 
 			ok, err := textAttempt(t, SMTPHandler, target)
@@ -835,70 +1179,73 @@ func TestSMTPHandlerTriesPlainThenLoginOnAFreshConnection(t *testing.T) {
 	}
 }
 
-// TestSMTPHandlerTakesARefusalFromTheCodeOrWordingOfTheReply: a failed AUTH is
-// a verdict on the password only if the reply has one of two codes or four
-// words in it. PLAIN and LOGIN are judged alike.
-func TestSMTPHandlerTakesARefusalFromTheCodeOrWordingOfTheReply(t *testing.T) {
+// TestSMTPHandlerReadsTheVerdictFromTheCodeOfTheReply: the text of a reply to
+// AUTH is free, and the words in it prove nothing. 535 is the server's word on
+// the credential (RFC 4954, 6); a handful of codes turn the mechanism down;
+// anything else is no verdict at all.
+func TestSMTPHandlerReadsTheVerdictFromTheCodeOfTheReply(t *testing.T) {
 	replies := []struct {
-		name    string
-		reply   string
-		refusal bool
+		name  string
+		reply string
+		want  outcome
+		again bool   // the next mechanism is tried
+		says  string // on the console
 	}{
-		{"the code for bad credentials", "535 5.7.8 Username and Password not accepted", true},
-		{"the code for a mechanism too weak", "534 5.7.9 Application-specific password required", true},
-		{"the word credentials", "530 5.7.0 Credentials rejected", true},
-		{"the word denied, in capitals", "550 5.7.1 ACCESS DENIED", true},
-		// What follows are not verdicts on the password, and are read as one
-		// for a word in them. Pinned as-is.
-		//
-		// The mechanism is not offered; the next one is never tried.
-		{"the word authentication, mechanism unknown", "504 5.7.4 Unrecognized authentication type", true},
-		// The server does no AUTH at all.
-		{"the word authentication, AUTH not enabled", "503 5.5.1 Error: authentication not enabled", true},
-		// RFC 4954, section 6: the server could not check right now.
-		{"the word authentication, temporary failure", "454 4.7.0 Temporary authentication failure", true},
-		// The exchange was malformed.
-		{"the word invalid", "501 5.5.2 Invalid base64 data", true},
-		// It is the client's address that the server objects to.
-		{"the word denied", "554 5.7.1 Client host rejected: Access denied", true},
+		{name: "535, credentials invalid", reply: "535 5.7.8 Username and Password not accepted", want: refused},
+		{name: "535 as Exchange words it", reply: "535 5.7.3 Authentication unsuccessful", want: refused},
+		// Google says this to the right password of an account that logs on
+		// with a second factor; a wrong one gets 535.
+		{name: "534, application-specific password wanted", reply: "534 5.7.9 Application-specific password required", want: accepted, says: "alice's password is correct, but the account needs an application-specific password"},
+		// Microsoft 365 says this to every credential of a tenant.
+		{name: "535 5.7.139, password logons switched off", reply: "535 5.7.139 Authentication unsuccessful, SmtpClientAuthentication is disabled for the Tenant.", want: errored, says: "has password logons switched off"},
 
-		{"none of them", "451 4.3.0 Internal server error", false},
-		{"none of them, mechanism not available", "504 5.3.3 AUTH mechanism not available", false},
+		// The mechanism, not the credential.
+		{name: "504, mechanism not recognised", reply: "504 5.7.4 Unrecognized authentication type", again: true},
+		{name: "534, mechanism too weak", reply: "534 5.7.9 Authentication mechanism is too weak", again: true},
+		{name: "538, encryption wanted for the mechanism", reply: "538 5.7.11 Encryption required for requested authentication mechanism", again: true},
+		{name: "503, no AUTH here", reply: "503 5.5.1 Error: authentication not enabled", again: true},
+		{name: "502, not implemented", reply: "502 5.5.1 Error: command not implemented", again: true},
+
+		// No verdict, whatever words the reply has in it.
+		{name: "454, temporary failure", reply: "454 4.7.0 Temporary authentication failure", want: errored},
+		{name: "501, malformed exchange", reply: "501 5.5.2 Invalid base64 data", want: errored},
+		{name: "530, credentials wanted in another way", reply: "530 5.7.0 Credentials rejected", want: errored},
+		{name: "550, access denied", reply: "550 5.7.1 ACCESS DENIED", want: errored},
+		{name: "554, the client's host rejected", reply: "554 5.7.1 Client host rejected: Access denied", want: errored},
+		{name: "451, internal error", reply: "451 4.3.0 Internal server error", want: errored},
+		{name: "421, service not available", reply: "421 4.7.0 Too many errors, closing connection", want: errored},
 	}
 
 	for _, tc := range replies {
-		t.Run("PLAIN answered with "+tc.name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
+			warned.Clear()
+			log := captureLog(t)
+			// LOGIN, the next mechanism, is accepted on this server.
 			target, sent := serveText(t, false, fakeSMTP{plain: tc.reply + "\r\n", login: smtpAccepts}.serve)
 
-			// What is not a refusal sends the handler on to LOGIN, which this
-			// server accepts.
 			ok, err := textAttempt(t, SMTPHandler, target)
-			wantVerdict(t, ok, err, !tc.refusal, "")
-			if connections := len(sent()); (connections == 1) != tc.refusal {
-				t.Errorf("the handler opened %d connection(s); refusal: %v", connections, tc.refusal)
+			want := tc.want
+			if tc.again {
+				want = accepted
 			}
-		})
-
-		t.Run("LOGIN answered with "+tc.name, func(t *testing.T) {
-			target, sent := serveText(t, false, fakeSMTP{plain: smtpNoPlain, login: tc.reply + "\r\n"}.serve)
-
-			// What is not a refusal comes back as the error it is: the
-			// reply's text, after its code.
-			wantErr := ""
-			if !tc.refusal {
-				_, wantErr, _ = strings.Cut(tc.reply, " ")
+			if got := outcomeOf(ok, err); got != want {
+				t.Errorf("handler returned (%v, %v), want %v", ok, err, want)
 			}
-			ok, err := textAttempt(t, SMTPHandler, target)
-			wantVerdict(t, ok, err, false, wantErr)
-			if connections := len(sent()); connections != 2 {
-				t.Errorf("the handler opened %d connection(s), want 2", connections)
+			if connections := len(sent()); (connections == 2) != tc.again {
+				t.Errorf("the handler opened %d connection(s); another mechanism to be tried: %v", connections, tc.again)
+			}
+			switch said := log.String(); {
+			case tc.says == "" && said != "":
+				t.Errorf("the console says %q, want nothing", said)
+			case !strings.Contains(said, tc.says):
+				t.Errorf("the console says %q, want it to hold %q", said, tc.says)
 			}
 		})
 	}
 }
 
 // TestSMTPHandlerGivesUpOnASilentServerAtItsSecondConnectionToo: the
-// connection for LOGIN is a new one, with a deadline of its own.
+// connection for the next mechanism is a new one, with a deadline of its own.
 func TestSMTPHandlerGivesUpOnASilentServerAtItsSecondConnectionToo(t *testing.T) {
 	var connections atomic.Int32
 	target, sent := serveText(t, false, func(p *textPeer) {

@@ -2,6 +2,8 @@ package modules
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/go-ldap/ldap/v3"
@@ -49,8 +51,19 @@ func LDAPHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout ti
 		return true, nil
 	}
 
-	if ldapErr, ok := err.(*ldap.Error); ok && ldapErr.ResultCode == ldap.LDAPResultInvalidCredentials {
-		return false, nil
+	var refusal *ldap.Error
+	if errors.As(err, &refusal) && refusal.ResultCode == ldap.LDAPResultInvalidCredentials {
+		// A wrong password, on most directories. Active Directory answers
+		// so whenever a logon fails and gives its reason in the message.
+		diagnostic := ""
+		if refusal.Err != nil {
+			diagnostic = refusal.Err.Error()
+		}
+		valid, err := adBindVerdict(diagnostic, addr, credential.Username)
+		if err != nil {
+			return false, fmt.Errorf("ldap: %w", err)
+		}
+		return valid, nil
 	}
 	return false, err
 }

@@ -164,47 +164,32 @@ func TestEveryHandlerGivesUpOnASilentServer(t *testing.T) {
 	credentials := map[string]Credential{
 		"sshkey": {Username: "alice", Password: key.pem},
 	}
-	timeouts := map[string]time.Duration{
-		// The driver takes its timeout in whole seconds, and less than one
-		// comes out as none.
-		"mssql": time.Second,
-	}
-	// The handlers that take silence for an answer and report no error.
-	const (
-		asSNMPDoes = "an agent does not reply to a community string it does not know"
-		pinned     = "pinned as-is: the check takes every failure to mean that authentication is on"
-	)
-	silenceIsAnAnswer := map[string]string{
-		"snmp":                   asSNMPDoes,
-		"snmp default-community": asSNMPDoes,
-		"cassandra no-auth":      pinned,
-		"neo4j no-auth":          pinned,
+	// The handlers that take silence for an answer and report no error: an
+	// SNMP agent does not reply to a community string it does not know.
+	silenceIsAnAnswer := map[string]bool{
+		"snmp":                   true,
+		"snmp default-community": true,
 	}
 
 	type attempt struct {
 		name       string // of the module, with that of the check if it is one
 		handler    ModuleHandler
 		credential Credential
-		timeout    time.Duration
 		overTLS    bool
 	}
 	var attempts []attempt
 	for _, name := range Names() {
 		module := Modules[name]
 
-		limit := timeout
-		if longer, ok := timeouts[name]; ok {
-			limit = longer
-		}
 		credential := Credential{Username: "alice", Password: "secret"}
 		if special, ok := credentials[name]; ok {
 			credential = special
 		}
 
 		for _, overTLS := range []bool{false, true} {
-			attempts = append(attempts, attempt{name, module.Handler, credential, limit, overTLS})
+			attempts = append(attempts, attempt{name, module.Handler, credential, overTLS})
 			for _, check := range module.VulnChecks {
-				attempts = append(attempts, attempt{name + " " + check.Name, check.Handler, check.Creds[0], limit, overTLS})
+				attempts = append(attempts, attempt{name + " " + check.Name, check.Handler, check.Creds[0], overTLS})
 			}
 		}
 	}
@@ -223,7 +208,7 @@ func TestEveryHandlerGivesUpOnASilentServer(t *testing.T) {
 		target.SetExtra(TargetDomainKey, "corp.local")
 		target.SetExtra(TargetDatabaseKey, "FREEPDB1")
 
-		dialer, err := utils.NewProxyAwareDialer("", "", a.timeout, "bruter-test", nil)
+		dialer, err := utils.NewProxyAwareDialer("", "", timeout, "bruter-test", nil)
 		if err != nil {
 			t.Fatalf("NewProxyAwareDialer: %v", err)
 		}
@@ -232,7 +217,7 @@ func TestEveryHandlerGivesUpOnASilentServer(t *testing.T) {
 			done := make(chan result, 1)
 			go func() {
 				start := time.Now()
-				ok, err := a.handler(context.Background(), dialer, a.timeout, target, &a.credential)
+				ok, err := a.handler(context.Background(), dialer, timeout, target, &a.credential)
 				done <- result{attempt: a, outcome: outcomeOf(ok, err), elapsed: time.Since(start)}
 			}()
 			select {
@@ -249,12 +234,12 @@ func TestEveryHandlerGivesUpOnASilentServer(t *testing.T) {
 		where := fmt.Sprintf("%s (tls=%v)", r.name, r.overTLS)
 
 		want := errored
-		if _, ok := silenceIsAnAnswer[r.name]; ok {
+		if silenceIsAnAnswer[r.name] {
 			want = refused
 		}
 		switch {
 		case r.noAnswer:
-			t.Errorf("%s: still waiting after %s, with a timeout of %s", where, patience, r.timeout)
+			t.Errorf("%s: still waiting after %s, with a timeout of %s", where, patience, timeout)
 		case r.outcome != want:
 			t.Errorf("%s: returned %v after %s, want %v", where, r.outcome, r.elapsed.Round(time.Millisecond), want)
 		}

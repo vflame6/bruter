@@ -43,7 +43,7 @@ func TeamSpeakHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeo
 	}
 
 	// Send login command.
-	if _, err = fmt.Fprintf(conn, "login %s %s\n", credential.Username, credential.Password); err != nil {
+	if _, err = fmt.Fprintf(conn, "login %s %s\n", ts3Escape(credential.Username), ts3Escape(credential.Password)); err != nil {
 		return false, err
 	}
 
@@ -79,6 +79,18 @@ func TeamSpeakHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeo
 		// answers every login alike now, whatever the password.
 		return false, fmt.Errorf("teamspeak: %s", message)
 	}
+}
+
+// ts3Escaper writes a value the way a ServerQuery command carries one: a
+// command is a line of words, so whatever would end a word or the line is
+// escaped (ServerQuery manual, "Escaping").
+var ts3Escaper = strings.NewReplacer(
+	`\`, `\\`, `/`, `\/`, ` `, `\s`, `|`, `\p`,
+	"\a", `\a`, "\b", `\b`, "\f", `\f`, "\n", `\n`, "\r", `\r`, "\t", `\t`, "\v", `\v`,
+)
+
+func ts3Escape(value string) string {
+	return ts3Escaper.Replace(value)
 }
 
 // ts3Error reads the error line that ends a ServerQuery reply:
