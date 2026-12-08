@@ -7,19 +7,23 @@ import (
 	"net"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/vflame6/bruter/utils"
 )
 
 // newTargetRequest builds an HTTP request for a path on the target: https when
-// the target's encryption flag is set, http otherwise. A target that was given
-// by name rather than by address is addressed by that name in the Host header,
-// so that name-based virtual hosts answer for the right site.
+// the target's encryption flag is set, http otherwise.
+//
+// The connection goes to the resolved address, so a target that was given by
+// name is named again in the Host header, where name-based virtual hosts look
+// for it. As in a browser, the header carries the port unless it is the
+// scheme's default.
 func newTargetRequest(ctx context.Context, target *Target, method, path string, body io.Reader) (*http.Request, error) {
-	scheme := "http"
+	scheme, defaultPort := "http", 80
 	if target.Encryption {
-		scheme = "https"
+		scheme, defaultPort = "https", 443
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, scheme+"://"+target.Addr()+path, body)
@@ -27,12 +31,15 @@ func newTargetRequest(ctx context.Context, target *Target, method, path string, 
 		return nil, err
 	}
 
-	if net.ParseIP(target.OriginalTarget) == nil {
-		host := target.OriginalTarget
-		if h, _, err := net.SplitHostPort(target.OriginalTarget); err == nil {
-			host = h
+	name := target.OriginalTarget
+	if host, _, err := net.SplitHostPort(name); err == nil {
+		name = host
+	}
+	if name != "" && net.ParseIP(name) == nil {
+		req.Host = name
+		if target.Port != defaultPort {
+			req.Host = net.JoinHostPort(name, strconv.Itoa(target.Port))
 		}
-		req.Host = host
 	}
 	return req, nil
 }

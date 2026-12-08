@@ -10,46 +10,33 @@ import (
 	etcd "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 )
 
-var etcdLoggerCfg = zap.Config{
-	Encoding:         "console",
-	Level:            zap.NewAtomicLevelAt(zap.DebugLevel),
-	OutputPaths:      []string{"/dev/null"},
-	ErrorOutputPaths: []string{"/dev/null"},
-}
+// etcd's client logs through zap; none of it belongs in scan output.
+var etcdLogger = zap.NewNop()
 
-var etcdLogger, _ = etcdLoggerCfg.Build()
+// etcdClient builds a client for the target. The client chooses its transport
+// security from the TLS setting alone: plaintext when it is nil.
+func etcdClient(dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target) (*etcd.Client, error) {
+	cfg := etcd.Config{
+		Logger:      etcdLogger,
+		Endpoints:   []string{target.Addr()},
+		DialTimeout: timeout,
+		DialOptions: []grpc.DialOption{
+			grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+				return dialer.DialContext(ctx, "tcp", addr)
+			}),
+		},
+	}
+	if target.Encryption {
+		cfg.TLS = utils.GetTLSConfig()
+	}
+	return etcd.New(cfg)
+}
 
 // EtcdHandler is an implementation of ModuleHandler for etcd service
 func EtcdHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
-	var client *etcd.Client
-	var err error
-
-	dialOptions := []grpc.DialOption{
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "tcp", addr)
-		}),
-	}
-
-	if target.Encryption {
-		client, err = etcd.New(etcd.Config{
-			Logger:      etcdLogger,
-			DialOptions: dialOptions,
-			Endpoints:   []string{target.Addr()},
-			DialTimeout: timeout,
-			TLS:         utils.GetTLSConfig(),
-		})
-	} else {
-		client, err = etcd.New(etcd.Config{
-			Logger:      etcdLogger,
-			DialOptions: dialOptions,
-			Endpoints:   []string{target.Addr()},
-			DialTimeout: timeout,
-		})
-	}
+	client, err := etcdClient(dialer, timeout, target)
 	if err != nil {
 		// connection error
 		return false, err
@@ -60,35 +47,24 @@ func EtcdHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout ti
 	defer cancel()
 
 	_, err = client.Authenticate(authCtx, credential.Username, credential.Password)
-	if err != nil {
-		// authentication error
+	switch {
+	case err == nil:
+		// successful connection and authentication
+		return true, nil
+	case strings.Contains(err.Error(), "etcdserver:"):
+		// The server answered and turned the credential down (or has
+		// authentication switched off, which leaves nothing to log in to).
 		return false, nil
+	default:
+		// Nothing answered as etcd: a dead port, a failed TLS handshake, a
+		// timeout. That says nothing about the password.
+		return false, err
 	}
-
-	// successful connection and authentication
-	return true, nil
 }
 
 // EtcdNoAuthHandler checks if etcd is accessible without authentication.
 func EtcdNoAuthHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
-	dialOptions := []grpc.DialOption{
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "tcp", addr)
-		}),
-	}
-
-	cfg := etcd.Config{
-		Logger:      etcdLogger,
-		DialOptions: dialOptions,
-		Endpoints:   []string{target.Addr()},
-		DialTimeout: timeout,
-	}
-	if target.Encryption {
-		cfg.TLS = utils.GetTLSConfig()
-	}
-
-	client, err := etcd.New(cfg)
+	client, err := etcdClient(dialer, timeout, target)
 	if err != nil {
 		return false, err
 	}

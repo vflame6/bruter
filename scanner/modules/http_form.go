@@ -12,38 +12,47 @@ import (
 	"github.com/vflame6/bruter/utils"
 )
 
+// Target.Extra keys through which the scanner hands the --form-* options to
+// HTTPFormHandler, and what the handler assumes for the ones left unset.
+const (
+	FormPathKey    = "form_path"
+	FormUserKey    = "form_user"
+	FormPassKey    = "form_pass"
+	FormFailKey    = "form_fail"
+	FormSuccessKey = "form_success"
+	FormExtraKey   = "form_extra"
+
+	DefaultFormPath = "/login"
+	DefaultFormUser = "username"
+	DefaultFormPass = "password"
+)
+
 // HTTPFormHandler is an implementation of ModuleHandler for HTTP form-based authentication.
-// Uses POST to submit login forms. Requires target Extra fields to configure:
-//   - "form_path":    URL path to POST to (e.g. "/login")
-//   - "form_user":    form field name for username (e.g. "username")
-//   - "form_pass":    form field name for password (e.g. "password")
-//   - "form_fail":    string in response body indicating failure (e.g. "Invalid password")
-//   - "form_success": string in response body indicating success (optional, alternative to form_fail)
-//   - "form_extra":   additional POST parameters (e.g. "csrf_token=abc&submit=Login")
+// It posts the login form and reads the outcome from the response.
 //
-// Usage example:
+// The form is described by the --form-* flags, which reach the handler as
+// target extras:
 //
 //	bruter http-form -t target:80 -u admin -p passwords.txt \
-//	  --form-path "/login" --form-user "username" --form-pass "password" \
+//	  --form-path /login --form-user username --form-pass password \
 //	  --form-fail "Invalid credentials"
+//
+// --form-success or --form-fail names text whose presence in the response
+// settles the outcome. Without either, a redirect is read as a successful
+// login, and a plain 200 is reported as an error because it could be either.
 func HTTPFormHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
-	// Get form configuration from target Extra.
-	formPath, _ := target.GetExtra("form_path")
-	formUser, _ := target.GetExtra("form_user")
-	formPass, _ := target.GetExtra("form_pass")
-	formFail, _ := target.GetExtra("form_fail")
-	formSuccess, _ := target.GetExtra("form_success")
-	formExtra, _ := target.GetExtra("form_extra")
-
-	if formPath == "" {
-		formPath = "/login"
+	extra := func(key, fallback string) string {
+		if value, ok := target.GetExtra(key); ok && value != "" {
+			return value
+		}
+		return fallback
 	}
-	if formUser == "" {
-		formUser = "username"
-	}
-	if formPass == "" {
-		formPass = "password"
-	}
+	formPath := extra(FormPathKey, DefaultFormPath)
+	formUser := extra(FormUserKey, DefaultFormUser)
+	formPass := extra(FormPassKey, DefaultFormPass)
+	formFail := extra(FormFailKey, "")
+	formSuccess := extra(FormSuccessKey, "")
+	formExtra := extra(FormExtraKey, "")
 
 	// Build form data.
 	formData := url.Values{}

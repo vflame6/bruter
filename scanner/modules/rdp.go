@@ -1,627 +1,276 @@
 package modules
 
 import (
-	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/md5"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"strings"
+	"syscall"
 	"time"
-	"unicode/utf16"
 
 	"github.com/vflame6/bruter/utils"
 )
 
-// RDP NLA/CredSSP authentication constants
+// Security protocols a client can ask for in the X.224 negotiation
+// (MS-RDPBCGR 2.2.1.1.1).
 const (
-	// X.224 Connection Request
-	tpktVersion = 3
-
-	// RDP Negotiation Request types
-	typeRDPNegReq byte = 0x01
-
-	// RDP Negotiation Response types
-	typeRDPNegRsp  byte = 0x02
-	typeRDPNegFail byte = 0x03
-
-	// NTLM message types
-	ntlmNegotiate    uint32 = 1
-	ntlmAuthenticate uint32 = 3
-
-	// NTLM negotiate flags
-	ntlmNegUnicode      uint32 = 0x00000001
-	ntlmNegNTLM         uint32 = 0x00000200
-	ntlmReqTarget       uint32 = 0x00000004
-	ntlmNegAlwaysSign   uint32 = 0x00008000
-	ntlmNegExtendedSess uint32 = 0x00080000
-	ntlmNegTargetInfo   uint32 = 0x00800000
-	ntlmNeg56           uint32 = 0x80000000
-	ntlmNeg128          uint32 = 0x20000000
-	ntlmNegKeyExchange  uint32 = 0x40000000
+	rdpProtocolSSL      = 0x1
+	rdpProtocolHybrid   = 0x2 // TLS, then CredSSP: Network Level Authentication
+	rdpProtocolHybridEx = 0x8
 )
 
-var ntlmSignature = []byte("NTLMSSP\x00")
+// credSSPVersion is the protocol version this client announces (MS-CSSP
+// 2.2.1). From version 5 on the public-key binding is a hash over a client
+// nonce, which is what servers patched against CVE-2018-0886 insist on.
+const credSSPVersion = 6
 
 // RDPHandler is an implementation of ModuleHandler for Remote Desktop Protocol (RDP).
-// Default port: 3389. Implements NLA (Network Level Authentication) via CredSSP/NTLM.
-// The username can be specified as "DOMAIN\username" or just "username".
+// Default port: 3389.
+//
+// It tests a credential through Network Level Authentication, which is where a
+// current Windows host checks it: an X.224 negotiation, a TLS handshake, and
+// then CredSSP carrying an NTLMv2 logon. The exchange stops once the server
+// has accepted or refused the logon; no desktop session is opened.
+//
+// The username can be given as "DOMAIN\username" or just "username".
 func RDPHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
-	addr := target.Addr()
-
-	username := credential.Username
-	domain := ""
-	if idx := strings.IndexByte(username, '\\'); idx >= 0 {
-		domain = username[:idx]
-		username = username[idx+1:]
+	domain, username := "", credential.Username
+	if before, after, found := strings.Cut(credential.Username, `\`); found {
+		domain, username = before, after
 	}
 
-	// Step 1: TCP connect
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	conn, err := dialer.DialContext(ctx, "tcp", target.Addr())
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = conn.Close() }()
 
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
-	} else {
-		_ = conn.SetDeadline(time.Now().Add(timeout))
-	}
+	_ = conn.SetDeadline(time.Now().Add(timeout))
 
-	// Step 2: Send X.224 Connection Request with NLA negotiation
-	if err := sendX224ConnReq(conn); err != nil {
+	if err := rdpRequestNLA(conn); err != nil {
 		return false, err
 	}
 
-	// Step 3: Read X.224 Connection Confirm
-	nlaSupported, err := readX224ConnConfirm(conn)
-	if err != nil {
-		return false, err
-	}
-	if !nlaSupported {
-		return false, fmt.Errorf("server does not support NLA")
-	}
-
-	// Step 4: TLS handshake
-	tlsConn := tls.Client(conn, &tls.Config{
-		InsecureSkipVerify: true,
-		NextProtos:         []string{""},
-	})
+	tlsConn := tls.Client(conn, utils.GetTLSConfig())
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		return false, fmt.Errorf("tls handshake: %w", err)
+		return false, fmt.Errorf("rdp: tls handshake: %w", err)
 	}
-	defer func() { _ = tlsConn.Close() }()
 
-	// Step 5: CredSSP/NTLM authentication
-	return credSSPAuth(tlsConn, domain, username, credential.Password)
+	return credSSPLogon(tlsConn, domain, username, credential.Password)
 }
 
-// sendX224ConnReq sends an X.224 Connection Request with RDP Negotiation Request for NLA
-func sendX224ConnReq(conn net.Conn) error {
-	// RDP Negotiation Request: type=0x01, flags=0, length=8, protocol=NLA(3)
-	negReq := []byte{typeRDPNegReq, 0x00, 0x08, 0x00, 0x03, 0x00, 0x00, 0x00}
-
-	// X.224 CR: length indicator, CR code (0xe0), dst-ref, src-ref, class
-	x224 := []byte{(byte)(6 + len(negReq)), 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00}
-	x224 = append(x224, negReq...)
-
-	// TPKT header: version=3, reserved=0, length(2 bytes big-endian)
-	totalLen := 4 + len(x224)
-	tpkt := []byte{tpktVersion, 0x00, byte(totalLen >> 8), byte(totalLen & 0xff)}
-
-	pkt := make([]byte, 0, len(tpkt)+len(x224))
-	pkt = append(pkt, tpkt...)
-	pkt = append(pkt, x224...)
-
-	_, err := conn.Write(pkt)
-	return err
-}
-
-// readX224ConnConfirm reads the X.224 Connection Confirm and checks for NLA support
-func readX224ConnConfirm(conn net.Conn) (bool, error) {
-	// Read TPKT header (4 bytes)
-	tpktHdr := make([]byte, 4)
-	if _, err := io.ReadFull(conn, tpktHdr); err != nil {
-		return false, fmt.Errorf("read tpkt: %w", err)
+// rdpRequestNLA sends the X.224 Connection Request asking for Network Level
+// Authentication and checks that the server agreed to it (MS-RDPBCGR 2.2.1.1
+// and 2.2.1.2). After it returns nil the server expects a TLS handshake.
+func rdpRequestNLA(conn net.Conn) error {
+	request := []byte{
+		3, 0, 0, 19, // TPKT: version 3, 19 bytes in all
+		14, 0xe0, 0, 0, 0, 0, 0, // X.224 Connection Request, class 0
+		1, 0, 8, 0, rdpProtocolSSL | rdpProtocolHybrid, 0, 0, 0, // RDP_NEG_REQ
 	}
-	if tpktHdr[0] != tpktVersion {
-		return false, fmt.Errorf("invalid tpkt version: %d", tpktHdr[0])
-	}
-	pktLen := int(binary.BigEndian.Uint16(tpktHdr[2:4]))
-	if pktLen < 7 || pktLen > 1024 {
-		return false, fmt.Errorf("invalid tpkt length: %d", pktLen)
+	if _, err := conn.Write(request); err != nil {
+		return err
 	}
 
-	// Read the rest
-	data := make([]byte, pktLen-4)
-	if _, err := io.ReadFull(conn, data); err != nil {
-		return false, fmt.Errorf("read x224: %w", err)
+	header := make([]byte, 4)
+	if _, err := io.ReadFull(conn, header); err != nil {
+		return fmt.Errorf("rdp: reading the connection confirm: %w", err)
+	}
+	length := int(binary.BigEndian.Uint16(header[2:]))
+	if header[0] != 3 || length < 11 || length > 1024 {
+		return fmt.Errorf("rdp: the reply is not from a Remote Desktop server (it starts % x)", header)
+	}
+	confirm := make([]byte, length-4)
+	if _, err := io.ReadFull(conn, confirm); err != nil {
+		return fmt.Errorf("rdp: reading the connection confirm: %w", err)
+	}
+	if confirm[1]&0xf0 != 0xd0 {
+		return fmt.Errorf("rdp: expected an X.224 connection confirm, got type 0x%02x", confirm[1])
 	}
 
-	// X.224 CC: first byte is length indicator, second byte should be 0xd0 (CC)
-	if len(data) < 2 || data[1] != 0xd0 {
-		return false, fmt.Errorf("not a connection confirm: 0x%02x", data[1])
+	// The negotiation answer follows the seven-byte X.224 header. A server that
+	// sends none only speaks classic RDP security.
+	const noNLA = "rdp: the server does not use Network Level Authentication, so it has no CredSSP logon to test"
+	if len(confirm) < 7+8 {
+		return errors.New(noNLA)
 	}
-
-	// Check for RDP Negotiation Response after the X.224 header (7 bytes from TPKT start = 3 bytes into data)
-	// The neg response starts after the X.224 CC header (variable length)
-	li := int(data[0])
-	if li+1 > len(data) {
-		return false, fmt.Errorf("invalid length indicator")
-	}
-
-	// Search for negotiation response in the payload
-	for i := 1; i < len(data)-3; i++ {
-		if data[i] == typeRDPNegRsp && i+7 < len(data) {
-			// Selected protocol is at offset +4 (4 bytes LE)
-			selectedProto := binary.LittleEndian.Uint32(data[i+4 : i+8])
-			return selectedProto&0x03 != 0, nil // NLA or TLS+NLA
+	answer := confirm[7:15]
+	value := binary.LittleEndian.Uint32(answer[4:])
+	switch answer[0] {
+	case 2: // RDP_NEG_RSP: the protocol the server selected
+		if value&(rdpProtocolHybrid|rdpProtocolHybridEx) == 0 {
+			return errors.New(noNLA)
 		}
-		if data[i] == typeRDPNegFail {
-			return false, fmt.Errorf("negotiation failure")
-		}
-	}
-
-	// No negotiation response found — server might only support standard RDP
-	return false, nil
-}
-
-// credSSPAuth performs CredSSP authentication using NTLM
-func credSSPAuth(conn net.Conn, domain, username, password string) (bool, error) {
-	// Send TSRequest with NTLM Negotiate
-	negMsg := buildNTLMNegotiate()
-	tsReq := buildTSRequest(1, negMsg, nil)
-	if err := writeCredSSP(conn, tsReq); err != nil {
-		return false, err
-	}
-
-	// Read TSRequest with NTLM Challenge
-	tsRespData, err := readCredSSP(conn)
-	if err != nil {
-		return false, err
-	}
-
-	challengeMsg, err := extractNTLMFromTSRequest(tsRespData)
-	if err != nil {
-		return false, err
-	}
-
-	if len(challengeMsg) < 32 {
-		return false, fmt.Errorf("invalid ntlm challenge")
-	}
-
-	// Parse challenge and build authenticate message
-	authMsg, err := buildNTLMAuthenticate(challengeMsg, domain, username, password)
-	if err != nil {
-		return false, err
-	}
-
-	// Send TSRequest with NTLM Authenticate
-	tsReq2 := buildTSRequest(3, authMsg, nil)
-	if err := writeCredSSP(conn, tsReq2); err != nil {
-		return false, err
-	}
-
-	// Read response — success or failure
-	respData, err := readCredSSP(conn)
-	if err != nil {
-		// Connection closed or error usually means auth failure
-		return false, nil
-	}
-
-	// If we get an error code in TSRequest, auth failed
-	if hasCredSSPError(respData) {
-		return false, nil
-	}
-
-	// If we get a valid response without error, auth succeeded
-	return true, nil
-}
-
-// buildNTLMNegotiate builds an NTLM Type 1 (Negotiate) message
-func buildNTLMNegotiate() []byte {
-	flags := ntlmNegUnicode | ntlmNegNTLM | ntlmReqTarget | ntlmNegAlwaysSign |
-		ntlmNegExtendedSess | ntlmNegTargetInfo | ntlmNeg56 | ntlmNeg128 | ntlmNegKeyExchange
-
-	buf := new(bytes.Buffer)
-	buf.Write(ntlmSignature)
-	_ = binary.Write(buf, binary.LittleEndian, ntlmNegotiate)
-	_ = binary.Write(buf, binary.LittleEndian, flags)
-	// Domain name fields (empty): len, maxlen, offset
-	buf.Write([]byte{0, 0, 0, 0, 0, 0, 0, 0})
-	// Workstation fields (empty): len, maxlen, offset
-	buf.Write([]byte{0, 0, 0, 0, 0, 0, 0, 0})
-	return buf.Bytes()
-}
-
-// buildNTLMAuthenticate builds an NTLM Type 3 (Authenticate) message
-func buildNTLMAuthenticate(challenge []byte, domain, username, password string) ([]byte, error) {
-	// Parse server challenge (8 bytes at offset 24)
-	if len(challenge) < 32 {
-		return nil, fmt.Errorf("challenge too short")
-	}
-	serverChallenge := challenge[24:32]
-
-	// Get target info if available
-	var targetInfo []byte
-	if len(challenge) > 44 {
-		tiLen := binary.LittleEndian.Uint16(challenge[40:42])
-		tiOff := binary.LittleEndian.Uint32(challenge[44:48])
-		if int(tiOff)+int(tiLen) <= len(challenge) {
-			targetInfo = challenge[tiOff : tiOff+uint32(tiLen)]
-		}
-	}
-
-	// Compute NTLMv2 response
-	ntHash := ntlmHash(password)
-	usernameUpper := strings.ToUpper(username)
-	identity := toUTF16LE(usernameUpper)
-	identity = append(identity, toUTF16LE(domain)...)
-
-	responseKeyNT := hmacMD5(ntHash, identity)
-
-	// Client challenge (8 random bytes)
-	clientChallenge := make([]byte, 8)
-	if _, err := rand.Read(clientChallenge); err != nil {
-		return nil, err
-	}
-
-	// Build NTLMv2 client blob
-	blob := new(bytes.Buffer)
-	blob.WriteByte(0x01)                 // RespType
-	blob.WriteByte(0x01)                 // HiRespType
-	blob.Write([]byte{0, 0, 0, 0, 0, 0}) // Reserved
-	// Timestamp (current time as Windows FILETIME)
-	now := time.Now().UnixNano()/100 + 116444736000000000
-	_ = binary.Write(blob, binary.LittleEndian, now)
-	blob.Write(clientChallenge)
-	blob.Write([]byte{0, 0, 0, 0}) // Reserved
-	if targetInfo != nil {
-		blob.Write(targetInfo)
-	}
-	blob.Write([]byte{0, 0, 0, 0}) // End of target info
-
-	blobBytes := blob.Bytes()
-
-	// serverChallenge is a sub-slice of the caller's Type 2 message buffer, so
-	// appending to it directly would scribble over challenge[32:] (the target
-	// info block). Build both buffers in freshly allocated slices instead.
-	temp := make([]byte, 0, len(serverChallenge)+len(blobBytes))
-	temp = append(temp, serverChallenge...)
-	temp = append(temp, blobBytes...)
-
-	ntProofStr := hmacMD5(responseKeyNT, temp)
-
-	ntResponse := make([]byte, 0, len(ntProofStr)+len(blobBytes))
-	ntResponse = append(ntResponse, ntProofStr...)
-	ntResponse = append(ntResponse, blobBytes...)
-
-	// Build Type 3 message
-	domainBytes := toUTF16LE(domain)
-	userBytes := toUTF16LE(username)
-	workstation := toUTF16LE("")
-
-	// Calculate offsets (header is 88 bytes for NTLMv2)
-	offset := uint32(88)
-	domainOff := offset
-	offset += uint32(len(domainBytes))
-	userOff := offset
-	offset += uint32(len(userBytes))
-	wsOff := offset
-	offset += uint32(len(workstation))
-	lmOff := offset
-	lmResponse := make([]byte, 24) // Empty LM response for NTLMv2
-	offset += uint32(len(lmResponse))
-	ntOff := offset
-
-	flags := ntlmNegUnicode | ntlmNegNTLM | ntlmNegAlwaysSign |
-		ntlmNegExtendedSess | ntlmNegTargetInfo | ntlmNeg56 | ntlmNeg128 | ntlmNegKeyExchange
-
-	msg := new(bytes.Buffer)
-	msg.Write(ntlmSignature)
-	_ = binary.Write(msg, binary.LittleEndian, ntlmAuthenticate)
-	_ = binary.Write(msg, binary.LittleEndian, uint16(len(lmResponse)))
-	_ = binary.Write(msg, binary.LittleEndian, uint16(len(lmResponse)))
-	_ = binary.Write(msg, binary.LittleEndian, lmOff)
-	_ = binary.Write(msg, binary.LittleEndian, uint16(len(ntResponse)))
-	_ = binary.Write(msg, binary.LittleEndian, uint16(len(ntResponse)))
-	_ = binary.Write(msg, binary.LittleEndian, ntOff)
-	_ = binary.Write(msg, binary.LittleEndian, uint16(len(domainBytes)))
-	_ = binary.Write(msg, binary.LittleEndian, uint16(len(domainBytes)))
-	_ = binary.Write(msg, binary.LittleEndian, domainOff)
-	_ = binary.Write(msg, binary.LittleEndian, uint16(len(userBytes)))
-	_ = binary.Write(msg, binary.LittleEndian, uint16(len(userBytes)))
-	_ = binary.Write(msg, binary.LittleEndian, userOff)
-	_ = binary.Write(msg, binary.LittleEndian, uint16(len(workstation)))
-	_ = binary.Write(msg, binary.LittleEndian, uint16(len(workstation)))
-	_ = binary.Write(msg, binary.LittleEndian, wsOff)
-	// Encrypted random session key (empty)
-	_ = binary.Write(msg, binary.LittleEndian, uint16(0))
-	_ = binary.Write(msg, binary.LittleEndian, uint16(0))
-	_ = binary.Write(msg, binary.LittleEndian, uint32(0))
-	_ = binary.Write(msg, binary.LittleEndian, flags)
-
-	msg.Write(domainBytes)
-	msg.Write(userBytes)
-	msg.Write(workstation)
-	msg.Write(lmResponse)
-	msg.Write(ntResponse)
-
-	return msg.Bytes(), nil
-}
-
-// ntlmHash computes the NT hash (MD4 of UTF-16LE password)
-func ntlmHash(password string) []byte {
-	utf16pw := toUTF16LE(password)
-	return md4Hash(utf16pw)
-}
-
-// md4Hash computes MD4 (used by NTLM). Implemented inline to avoid dependencies.
-func md4Hash(data []byte) []byte {
-	// Simple MD4 implementation
-	var h [4]uint32
-	h[0] = 0x67452301
-	h[1] = 0xefcdab89
-	h[2] = 0x98badcfe
-	h[3] = 0x10325476
-
-	// Padding
-	origLen := len(data)
-	data = append(data, 0x80)
-	for len(data)%64 != 56 {
-		data = append(data, 0)
-	}
-	bits := uint64(origLen) * 8
-	data = binary.LittleEndian.AppendUint64(data, bits)
-
-	// Process blocks
-	for i := 0; i < len(data); i += 64 {
-		var x [16]uint32
-		for j := 0; j < 16; j++ {
-			x[j] = binary.LittleEndian.Uint32(data[i+j*4 : i+j*4+4])
-		}
-
-		a, b, c, d := h[0], h[1], h[2], h[3]
-
-		// Round 1
-		ff := func(a, b, c, d, x uint32, s uint) uint32 {
-			return rotl32(a+((b&c)|((^b)&d))+x, s)
-		}
-		a = ff(a, b, c, d, x[0], 3)
-		d = ff(d, a, b, c, x[1], 7)
-		c = ff(c, d, a, b, x[2], 11)
-		b = ff(b, c, d, a, x[3], 19)
-		a = ff(a, b, c, d, x[4], 3)
-		d = ff(d, a, b, c, x[5], 7)
-		c = ff(c, d, a, b, x[6], 11)
-		b = ff(b, c, d, a, x[7], 19)
-		a = ff(a, b, c, d, x[8], 3)
-		d = ff(d, a, b, c, x[9], 7)
-		c = ff(c, d, a, b, x[10], 11)
-		b = ff(b, c, d, a, x[11], 19)
-		a = ff(a, b, c, d, x[12], 3)
-		d = ff(d, a, b, c, x[13], 7)
-		c = ff(c, d, a, b, x[14], 11)
-		b = ff(b, c, d, a, x[15], 19)
-
-		// Round 2
-		gg := func(a, b, c, d, x uint32, s uint) uint32 {
-			return rotl32(a+((b&c)|(b&d)|(c&d))+x+0x5a827999, s)
-		}
-		a = gg(a, b, c, d, x[0], 3)
-		d = gg(d, a, b, c, x[4], 5)
-		c = gg(c, d, a, b, x[8], 9)
-		b = gg(b, c, d, a, x[12], 13)
-		a = gg(a, b, c, d, x[1], 3)
-		d = gg(d, a, b, c, x[5], 5)
-		c = gg(c, d, a, b, x[9], 9)
-		b = gg(b, c, d, a, x[13], 13)
-		a = gg(a, b, c, d, x[2], 3)
-		d = gg(d, a, b, c, x[6], 5)
-		c = gg(c, d, a, b, x[10], 9)
-		b = gg(b, c, d, a, x[14], 13)
-		a = gg(a, b, c, d, x[3], 3)
-		d = gg(d, a, b, c, x[7], 5)
-		c = gg(c, d, a, b, x[11], 9)
-		b = gg(b, c, d, a, x[15], 13)
-
-		// Round 3
-		hh := func(a, b, c, d, x uint32, s uint) uint32 {
-			return rotl32(a+(b^c^d)+x+0x6ed9eba1, s)
-		}
-		a = hh(a, b, c, d, x[0], 3)
-		d = hh(d, a, b, c, x[8], 9)
-		c = hh(c, d, a, b, x[4], 11)
-		b = hh(b, c, d, a, x[12], 15)
-		a = hh(a, b, c, d, x[2], 3)
-		d = hh(d, a, b, c, x[10], 9)
-		c = hh(c, d, a, b, x[6], 11)
-		b = hh(b, c, d, a, x[14], 15)
-		a = hh(a, b, c, d, x[1], 3)
-		d = hh(d, a, b, c, x[9], 9)
-		c = hh(c, d, a, b, x[5], 11)
-		b = hh(b, c, d, a, x[13], 15)
-		a = hh(a, b, c, d, x[3], 3)
-		d = hh(d, a, b, c, x[11], 9)
-		c = hh(c, d, a, b, x[7], 11)
-		b = hh(b, c, d, a, x[15], 15)
-
-		h[0] += a
-		h[1] += b
-		h[2] += c
-		h[3] += d
-	}
-
-	result := make([]byte, 16)
-	for i := 0; i < 4; i++ {
-		binary.LittleEndian.PutUint32(result[i*4:], h[i])
-	}
-	return result
-}
-
-func rotl32(x uint32, n uint) uint32 {
-	return (x << n) | (x >> (32 - n))
-}
-
-func hmacMD5(key, data []byte) []byte {
-	mac := hmac.New(md5.New, key)
-	mac.Write(data)
-	return mac.Sum(nil)
-}
-
-func toUTF16LE(s string) []byte {
-	runes := utf16.Encode([]rune(s))
-	b := make([]byte, len(runes)*2)
-	for i, r := range runes {
-		binary.LittleEndian.PutUint16(b[i*2:], r)
-	}
-	return b
-}
-
-// CredSSP/TSRequest helpers using minimal ASN.1 DER encoding
-
-// buildTSRequest builds a CredSSP TSRequest message
-func buildTSRequest(version int, negoToken []byte, authInfo []byte) []byte {
-	// TSRequest ::= SEQUENCE {
-	//   version    [0] INTEGER,
-	//   negoTokens [1] OPTIONAL,
-	//   authInfo   [2] OPTIONAL,
-	// }
-	inner := new(bytes.Buffer)
-
-	// version [0] INTEGER
-	verBytes := asn1Int(version)
-	inner.Write(asn1Explicit(0, verBytes))
-
-	// negoTokens [1] SEQUENCE OF SEQUENCE { negoToken [0] OCTET STRING }
-	if negoToken != nil {
-		tokenOctet := asn1OctetString(negoToken)
-		tokenExplicit := asn1Explicit(0, tokenOctet)
-		tokenSeq := asn1Sequence(tokenExplicit)
-		tokensSeq := asn1Sequence(tokenSeq)
-		inner.Write(asn1Explicit(1, tokensSeq))
-	}
-
-	// authInfo [2] OCTET STRING
-	if authInfo != nil {
-		inner.Write(asn1Explicit(2, asn1OctetString(authInfo)))
-	}
-
-	return asn1Sequence(inner.Bytes())
-}
-
-func asn1Sequence(data []byte) []byte {
-	return asn1TLV(0x30, data)
-}
-
-func asn1OctetString(data []byte) []byte {
-	return asn1TLV(0x04, data)
-}
-
-func asn1Int(v int) []byte {
-	if v < 128 {
-		return asn1TLV(0x02, []byte{byte(v)})
-	}
-	// Multi-byte integer
-	b := new(bytes.Buffer)
-	_ = binary.Write(b, binary.BigEndian, int32(v))
-	data := b.Bytes()
-	// Strip leading zeros
-	for len(data) > 1 && data[0] == 0 {
-		data = data[1:]
-	}
-	return asn1TLV(0x02, data)
-}
-
-func asn1Explicit(tag int, data []byte) []byte {
-	return asn1TLV(byte(0xa0+tag), data)
-}
-
-func asn1TLV(tag byte, data []byte) []byte {
-	buf := new(bytes.Buffer)
-	buf.WriteByte(tag)
-	l := len(data)
-	switch {
-	case l < 128:
-		buf.WriteByte(byte(l))
-	case l < 256:
-		buf.WriteByte(0x81)
-		buf.WriteByte(byte(l))
+		return nil
+	case 3: // RDP_NEG_FAILURE
+		return fmt.Errorf("%s (negotiation failure code %d)", noNLA, value)
 	default:
-		buf.WriteByte(0x82)
-		buf.WriteByte(byte(l >> 8))
-		buf.WriteByte(byte(l & 0xff))
+		return fmt.Errorf("rdp: unexpected negotiation answer type 0x%02x", answer[0])
 	}
-	buf.Write(data)
-	return buf.Bytes()
 }
 
-// writeCredSSP writes a CredSSP message (framed as-is over TLS)
-func writeCredSSP(conn net.Conn, data []byte) error {
-	_, err := conn.Write(data)
+// tsRequest is the one message type of CredSSP (MS-CSSP 2.2.1).
+type tsRequest struct {
+	Version     int           `asn1:"explicit,tag:0"`
+	NegoTokens  []tsNegoToken `asn1:"explicit,optional,omitempty,tag:1"`
+	AuthInfo    []byte        `asn1:"explicit,optional,omitempty,tag:2"`
+	PubKeyAuth  []byte        `asn1:"explicit,optional,omitempty,tag:3"`
+	ErrorCode   int64         `asn1:"explicit,optional,default:0,tag:4"`
+	ClientNonce []byte        `asn1:"explicit,optional,omitempty,tag:5"`
+}
+
+type tsNegoToken struct {
+	Token []byte `asn1:"explicit,tag:0"`
+}
+
+func writeTSRequest(conn net.Conn, request tsRequest) error {
+	der, err := asn1.Marshal(request)
+	if err != nil {
+		return err
+	}
+	_, err = conn.Write(der)
 	return err
 }
 
-// readCredSSP reads a CredSSP TSRequest from the connection
-func readCredSSP(conn net.Conn) ([]byte, error) {
-	// Read ASN.1 tag + length
-	hdr := make([]byte, 2)
-	if _, err := io.ReadFull(conn, hdr); err != nil {
-		return nil, err
+// readTSRequest reads one DER-encoded TSRequest. CredSSP has no framing of its
+// own: the length in the outer SEQUENCE header is what delimits a message.
+func readTSRequest(conn net.Conn) (tsRequest, error) {
+	var request tsRequest
+
+	der := make([]byte, 2, 512)
+	if _, err := io.ReadFull(conn, der); err != nil {
+		return request, err
+	}
+	if der[0] != 0x30 {
+		return request, fmt.Errorf("credssp: expected a TSRequest, got tag 0x%02x", der[0])
 	}
 
-	var totalLen int
-	consumed := 2
-	if hdr[1] < 128 {
-		totalLen = int(hdr[1])
+	length := int(der[1])
+	if der[1]&0x80 != 0 {
+		octets := int(der[1] & 0x7f)
+		if octets == 0 || octets > 3 {
+			return request, errors.New("credssp: implausible TSRequest length")
+		}
+		der = append(der, make([]byte, octets)...)
+		if _, err := io.ReadFull(conn, der[2:]); err != nil {
+			return request, err
+		}
+		length = 0
+		for _, b := range der[2:] {
+			length = length<<8 | int(b)
+		}
+	}
+	if length > 64*1024 {
+		return request, fmt.Errorf("credssp: TSRequest of %d bytes is implausibly large", length)
+	}
+
+	header := len(der)
+	der = append(der, make([]byte, length)...)
+	if _, err := io.ReadFull(conn, der[header:]); err != nil {
+		return request, err
+	}
+	if _, err := asn1.Unmarshal(der, &request); err != nil {
+		return request, fmt.Errorf("credssp: malformed TSRequest: %w", err)
+	}
+	return request, nil
+}
+
+// credSSPLogon runs CredSSP (MS-CSSP 3.1.5) over an established TLS connection
+// up to the point where the server has judged the credential.
+//
+// The client sends an NTLM NEGOTIATE, receives the CHALLENGE, and answers with
+// the AUTHENTICATE message together with proof, sealed under the new NTLM
+// session, that it is talking to the holder of the TLS certificate. A server
+// that accepts the logon replies with its own sealed proof; one that rejects
+// it replies with an error code or, before CredSSP version 3, hangs up.
+func credSSPLogon(conn *tls.Conn, domain, username, password string) (bool, error) {
+	serverKey, err := tlsSubjectPublicKey(conn)
+	if err != nil {
+		return false, err
+	}
+
+	negotiate := ntlmNegotiateMessage()
+	if err := writeTSRequest(conn, tsRequest{Version: credSSPVersion, NegoTokens: []tsNegoToken{{negotiate}}}); err != nil {
+		return false, err
+	}
+
+	reply, err := readTSRequest(conn)
+	if err != nil {
+		return false, fmt.Errorf("credssp: reading the server's challenge: %w", err)
+	}
+	if len(reply.NegoTokens) == 0 {
+		return false, fmt.Errorf("credssp: the server sent no NTLM challenge (error code 0x%08x)", uint32(reply.ErrorCode))
+	}
+
+	authenticate, session, err := ntlmLogon(negotiate, reply.NegoTokens[0].Token, domain, username, password)
+	if err != nil {
+		return false, err
+	}
+
+	request := tsRequest{Version: credSSPVersion, NegoTokens: []tsNegoToken{{authenticate}}}
+	if min(reply.Version, credSSPVersion) >= 5 {
+		nonce := make([]byte, 32)
+		if _, err := rand.Read(nonce); err != nil {
+			return false, err
+		}
+		binding := sha256.New()
+		binding.Write([]byte("CredSSP Client-To-Server Binding Hash\x00"))
+		binding.Write(nonce)
+		binding.Write(serverKey)
+
+		request.ClientNonce = nonce
+		request.PubKeyAuth = session.seal(binding.Sum(nil))
 	} else {
-		lenBytes := int(hdr[1] & 0x7f)
-		if lenBytes > 4 {
-			return nil, fmt.Errorf("asn1 length too large")
-		}
-		lb := make([]byte, lenBytes)
-		if _, err := io.ReadFull(conn, lb); err != nil {
-			return nil, err
-		}
-		consumed += lenBytes
-		for _, b := range lb {
-			totalLen = (totalLen << 8) | int(b)
-		}
+		// Older servers are sent the public key itself.
+		request.PubKeyAuth = session.seal(serverKey)
+	}
+	if err := writeTSRequest(conn, request); err != nil {
+		return false, err
 	}
 
-	if totalLen > 65536 {
-		return nil, fmt.Errorf("credSSP message too large: %d", totalLen)
+	verdict, err := readTSRequest(conn)
+	switch {
+	case err != nil && hungUp(err):
+		// How a server without CredSSP error codes refuses a logon.
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("credssp: reading the server's verdict: %w", err)
+	case verdict.ErrorCode != 0:
+		return false, nil
+	case len(verdict.PubKeyAuth) > 0:
+		return true, nil
+	default:
+		return false, errors.New("credssp: the server's reply neither accepts nor refuses the logon")
 	}
-
-	data := make([]byte, consumed+totalLen)
-	copy(data, hdr)
-	if consumed > 2 {
-		copy(data[2:consumed], data[2:consumed])
-	}
-	if _, err := io.ReadFull(conn, data[consumed:]); err != nil {
-		return nil, err
-	}
-	return data, nil
 }
 
-// extractNTLMFromTSRequest extracts the NTLM token from a CredSSP TSRequest
-func extractNTLMFromTSRequest(data []byte) ([]byte, error) {
-	// Look for NTLMSSP signature in the data
-	idx := bytes.Index(data, ntlmSignature)
-	if idx < 0 {
-		return nil, fmt.Errorf("no NTLM message in TSRequest")
+// tlsSubjectPublicKey returns the server certificate's public key in the form
+// CredSSP binds to: the contents of the subjectPublicKey bit string.
+func tlsSubjectPublicKey(conn *tls.Conn) ([]byte, error) {
+	certificates := conn.ConnectionState().PeerCertificates
+	if len(certificates) == 0 {
+		return nil, errors.New("rdp: the server presented no certificate")
 	}
-	return data[idx:], nil
+
+	var info struct {
+		Algorithm pkix.AlgorithmIdentifier
+		PublicKey asn1.BitString
+	}
+	if _, err := asn1.Unmarshal(certificates[0].RawSubjectPublicKeyInfo, &info); err != nil {
+		return nil, fmt.Errorf("rdp: reading the server's public key: %w", err)
+	}
+	return info.PublicKey.RightAlign(), nil
 }
 
-// hasCredSSPError checks if a TSRequest contains an error code
-func hasCredSSPError(data []byte) bool {
-	// errorCode is [3] in TSRequest — look for context tag 0xa3
-	return bytes.Contains(data, []byte{0xa3})
+// hungUp reports whether a read failed because the peer closed the connection.
+func hungUp(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET)
 }

@@ -90,6 +90,12 @@ func (s *httpStub) target(t *testing.T, original string, useTLS bool) *Target {
 	return &Target{IP: net.ParseIP(host), Port: port, OriginalTarget: original, Encryption: useTLS}
 }
 
+// port is the port the stub listens on, as text.
+func (s *httpStub) port() string {
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(strings.TrimPrefix(s.server.URL, "https://"), "http://"))
+	return port
+}
+
 func (s *httpStub) request() seen {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -134,7 +140,7 @@ func TestStatusModulesSendTheirRequestAndReadTheStatus(t *testing.T) {
 		for _, status := range statuses {
 			t.Run(module.name+"/"+strconv.Itoa(status), func(t *testing.T) {
 				stub := newHTTPStub(t, false, status, "")
-				target := stub.target(t, "intranet.example:8443", false)
+				target := stub.target(t, "intranet.example:"+stub.port(), false)
 
 				ok, err := module.handler(context.Background(), testDialer(t), 2*time.Second, target,
 					&Credential{Username: "alice", Password: "s3cret"})
@@ -150,7 +156,7 @@ func TestStatusModulesSendTheirRequestAndReadTheStatus(t *testing.T) {
 				}
 
 				want := module.want
-				want.Host = "intranet.example"
+				want.Host = "intranet.example:" + stub.port()
 				if module.authenticated {
 					want.User, want.Pass, want.HasBasic = "alice", "s3cret", true
 				}
@@ -179,10 +185,11 @@ func TestStatusModulesUseHTTPSWhenTheTargetIsEncrypted(t *testing.T) {
 
 // TestHostHeaderFollowsHowTheTargetWasGiven: a target given by name has to
 // reach the server under that name, or name-based virtual hosts answer for the
-// wrong site.
+// wrong site. The port belongs in the header whenever it is not the scheme's
+// default (RFC 9110, section 7.2).
 func TestHostHeaderFollowsHowTheTargetWasGiven(t *testing.T) {
 	stub := newHTTPStub(t, false, 200, "")
-	address := strings.TrimPrefix(stub.server.URL, "http://")
+	address := "127.0.0.1:" + stub.port()
 
 	cases := []struct {
 		name     string
@@ -190,9 +197,9 @@ func TestHostHeaderFollowsHowTheTargetWasGiven(t *testing.T) {
 		wantHost string
 	}{
 		{"bare address", "127.0.0.1", address},
-		{"name", "intranet.example", "intranet.example"},
-		{"name with port", "intranet.example:8443", "intranet.example"},
-		{"address with port", address, "127.0.0.1"},
+		{"address with port", address, address},
+		{"name", "intranet.example", "intranet.example:" + stub.port()},
+		{"name with port", "intranet.example:" + stub.port(), "intranet.example:" + stub.port()},
 	}
 
 	for _, tc := range cases {
@@ -203,6 +210,48 @@ func TestHostHeaderFollowsHowTheTargetWasGiven(t *testing.T) {
 			}
 			if got := stub.request().Host; got != tc.wantHost {
 				t.Errorf("Host header = %q, want %q", got, tc.wantHost)
+			}
+		})
+	}
+}
+
+func TestTargetRequestNamesTheHostTheWayABrowserWould(t *testing.T) {
+	cases := []struct {
+		name       string
+		original   string
+		ip         string
+		port       int
+		encryption bool
+		wantURL    string
+		wantHost   string // "" leaves the header to the URL
+	}{
+		{"name on the http default port", "intranet.example", "192.0.2.10", 80, false, "http://192.0.2.10:80/x", "intranet.example"},
+		{"name on the https default port", "intranet.example", "192.0.2.10", 443, true, "https://192.0.2.10:443/x", "intranet.example"},
+		{"name on another port", "intranet.example:5984", "192.0.2.10", 5984, false, "http://192.0.2.10:5984/x", "intranet.example:5984"},
+		{"https default port spoken in plaintext", "intranet.example:443", "192.0.2.10", 443, false, "http://192.0.2.10:443/x", "intranet.example:443"},
+		{"address", "192.0.2.10", "192.0.2.10", 8080, false, "http://192.0.2.10:8080/x", ""},
+		{"address with port", "192.0.2.10:8080", "192.0.2.10", 8080, false, "http://192.0.2.10:8080/x", ""},
+		{"IPv6 address", "2001:db8::1", "2001:db8::1", 8080, false, "http://[2001:db8::1]:8080/x", ""},
+		{"IPv6 address with port", "[2001:db8::1]:8080", "2001:db8::1", 8080, false, "http://[2001:db8::1]:8080/x", ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			target := &Target{IP: net.ParseIP(tc.ip), Port: tc.port, OriginalTarget: tc.original, Encryption: tc.encryption}
+
+			req, err := newTargetRequest(context.Background(), target, "GET", "/x", nil)
+			if err != nil {
+				t.Fatalf("newTargetRequest: %v", err)
+			}
+			if got := req.URL.String(); got != tc.wantURL {
+				t.Errorf("URL = %q, want %q", got, tc.wantURL)
+			}
+			wantHost := tc.wantHost
+			if wantHost == "" {
+				wantHost = req.URL.Host
+			}
+			if req.Host != wantHost {
+				t.Errorf("Host = %q, want %q", req.Host, wantHost)
 			}
 		})
 	}
@@ -226,7 +275,7 @@ func TestVaultHandlerPostsThePasswordAndReadsTheBody(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			stub := newHTTPStub(t, false, tc.status, tc.body)
-			target := stub.target(t, "vault.example:8200", false)
+			target := stub.target(t, "vault.example:"+stub.port(), false)
 
 			ok, err := VaultHandler(context.Background(), testDialer(t), 2*time.Second, target,
 				&Credential{Username: "alice", Password: "s3cret"})
@@ -235,7 +284,7 @@ func TestVaultHandlerPostsThePasswordAndReadsTheBody(t *testing.T) {
 			}
 
 			want := seen{
-				Method: "POST", URI: "/v1/auth/userpass/login/alice", Host: "vault.example",
+				Method: "POST", URI: "/v1/auth/userpass/login/alice", Host: "vault.example:" + stub.port(),
 				ContentType: "application/json", Body: `{"password":"s3cret"}`,
 			}
 			if got := stub.request(); got != want {
@@ -260,13 +309,13 @@ func TestVaultNoAuthHandlerReadsTheHealthEndpoint(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			stub := newHTTPStub(t, false, tc.status, tc.body)
-			target := stub.target(t, "vault.example:8200", false)
+			target := stub.target(t, "vault.example:"+stub.port(), false)
 
 			ok, err := VaultNoAuthHandler(context.Background(), testDialer(t), 2*time.Second, target, &Credential{})
 			if ok != tc.want || err != nil {
 				t.Errorf("handler returned (%v, %v), want (%v, nil)", ok, err, tc.want)
 			}
-			want := seen{Method: "GET", URI: "/v1/sys/health", Host: "vault.example"}
+			want := seen{Method: "GET", URI: "/v1/sys/health", Host: "vault.example:" + stub.port()}
 			if got := stub.request(); got != want {
 				t.Errorf("request:\n got %+v\nwant %+v", got, want)
 			}
@@ -299,8 +348,76 @@ func TestHTTPFormHandlerPostsTheLoginFormWithItsDefaults(t *testing.T) {
 			}
 
 			want := seen{
-				Method: "POST", URI: "/login", Host: "app.example",
+				Method: "POST", URI: "/login", Host: "app.example:" + stub.port(),
 				ContentType: "application/x-www-form-urlencoded", Body: "password=s3cret&username=alice",
+			}
+			if got := stub.request(); got != want {
+				t.Errorf("request:\n got %+v\nwant %+v", got, want)
+			}
+		})
+	}
+}
+
+// TestHTTPFormHandlerHonoursItsOptions covers the form description the scanner
+// attaches to the target from the --form-* flags.
+func TestHTTPFormHandlerHonoursItsOptions(t *testing.T) {
+	cases := []struct {
+		name   string
+		extras map[string]string
+		status int
+		body   string
+		want   bool
+	}{
+		{
+			name:   "failure text present",
+			extras: map[string]string{FormFailKey: "Invalid credentials"},
+			status: 200, body: "<p>Invalid credentials</p>", want: false,
+		},
+		{
+			name:   "failure text absent",
+			extras: map[string]string{FormFailKey: "Invalid credentials"},
+			status: 200, body: "<p>Welcome back</p>", want: true,
+		},
+		{
+			name:   "success text present",
+			extras: map[string]string{FormSuccessKey: "Welcome back"},
+			status: 200, body: "<p>Welcome back</p>", want: true,
+		},
+		{
+			name:   "success text absent",
+			extras: map[string]string{FormSuccessKey: "Welcome back"},
+			status: 200, body: "<p>Try again</p>", want: false,
+		},
+		{
+			// When both are given the success text decides.
+			name:   "success text outranks failure text",
+			extras: map[string]string{FormSuccessKey: "Welcome back", FormFailKey: "Welcome"},
+			status: 200, body: "<p>Welcome back</p>", want: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := newHTTPStub(t, false, tc.status, tc.body)
+			target := stub.target(t, "app.example", false)
+			target.SetExtra(FormPathKey, "/auth/signin")
+			target.SetExtra(FormUserKey, "login")
+			target.SetExtra(FormPassKey, "pwd")
+			target.SetExtra(FormExtraKey, "csrf=abc&submit=Sign+in")
+			for key, value := range tc.extras {
+				target.SetExtra(key, value)
+			}
+
+			ok, err := HTTPFormHandler(context.Background(), testDialer(t), 2*time.Second, target,
+				&Credential{Username: "alice", Password: "s3cret"})
+			if ok != tc.want || err != nil {
+				t.Errorf("handler returned (%v, %v), want (%v, nil)", ok, err, tc.want)
+			}
+
+			want := seen{
+				Method: "POST", URI: "/auth/signin", Host: "app.example:" + stub.port(),
+				ContentType: "application/x-www-form-urlencoded",
+				Body:        "csrf=abc&login=alice&pwd=s3cret&submit=Sign+in",
 			}
 			if got := stub.request(); got != want {
 				t.Errorf("request:\n got %+v\nwant %+v", got, want)

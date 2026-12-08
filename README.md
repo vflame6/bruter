@@ -142,6 +142,18 @@ Flags:
                                  to (e.g. eth0)
       --user-agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"  
                                  User-Agent for HTTP connections
+      --form-path="/login"       http-form: path the login form is posted to
+      --form-user="username"     http-form: name of the form field holding the
+                                 username
+      --form-pass="password"     http-form: name of the form field holding the
+                                 password
+      --form-fail=""             http-form: text the response contains when a
+                                 login is rejected
+      --form-success=""          http-form: text the response contains when
+                                 a login is accepted; takes priority over
+                                 --form-fail
+      --form-extra=""            http-form: further form fields to send, as a
+                                 query string (e.g. 'csrf=abc&submit=Login')
   -s, --service=""               Filter services in 'all' mode (comma-separated,
                                  e.g. ftp,ssh,smb)
   -L, --[no-]list-services       List all supported services and exit

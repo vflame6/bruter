@@ -120,37 +120,6 @@ func (p *ProxyAwareDialer) DialTimeout(network, addr string, timeout time.Durati
 	return p.DialContext(ctx, network, addr)
 }
 
-// DialTLS establishes a TLS connection through the proxy
-func (p *ProxyAwareDialer) DialTLS(network, addr string, config *tls.Config) (net.Conn, error) {
-	conn, err := p.Dial(network, addr)
-	if err != nil {
-		return nil, err
-	}
-
-	if config == nil {
-		config = GetTLSConfig()
-	}
-
-	tlsConn := tls.Client(conn, config)
-
-	if err := tlsConn.SetDeadline(time.Now().Add(p.timeout)); err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-
-	if err := tlsConn.Handshake(); err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-
-	if err := tlsConn.SetDeadline(time.Time{}); err != nil {
-		_ = tlsConn.Close()
-		return nil, err
-	}
-
-	return tlsConn, nil
-}
-
 // DialTLSContext establishes a TLS connection with context support
 func (p *ProxyAwareDialer) DialTLSContext(ctx context.Context, network, addr string, config *tls.Config) (net.Conn, error) {
 	conn, err := p.DialContext(ctx, network, addr)
@@ -207,17 +176,4 @@ func (p *ProxyAwareDialer) DialAutoContext(ctx context.Context, network, addr st
 
 func (p *ProxyAwareDialer) Timeout() time.Duration {
 	return p.timeout
-}
-
-// TLSDialerWrapper wraps ProxyAwareDialer to use TLS for all connections
-type TLSDialerWrapper struct {
-	Dialer *ProxyAwareDialer
-}
-
-func (w *TLSDialerWrapper) Dial(network, addr string) (net.Conn, error) {
-	return w.Dialer.DialTLS(network, addr, GetTLSConfig())
-}
-
-func (w *TLSDialerWrapper) DialTimeout(network, addr string, timeout time.Duration) (net.Conn, error) {
-	return w.Dialer.DialTLS(network, addr, GetTLSConfig())
 }

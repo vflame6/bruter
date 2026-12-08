@@ -254,7 +254,7 @@ func (s *Scanner) RunSpray(ctx context.Context, command, targets string) error {
 	s.Opts.Command = command
 
 	s.loadCredentials()
-	collapseForEnum(s.Opts, &module)
+	collapseCredentials(s.Opts, &module)
 
 	// Streaming targets is incompatible with spray ordering: a round is only
 	// safe if every host is tried with the current password before the next

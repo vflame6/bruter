@@ -81,6 +81,14 @@ var (
 	// http flags
 	userAgentFlag = app.Flag("user-agent", "User-Agent for HTTP connections").Default("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36").String()
 
+	// http-form flags
+	formPathFlag    = app.Flag("form-path", "http-form: path the login form is posted to").Default(modules.DefaultFormPath).String()
+	formUserFlag    = app.Flag("form-user", "http-form: name of the form field holding the username").Default(modules.DefaultFormUser).String()
+	formPassFlag    = app.Flag("form-pass", "http-form: name of the form field holding the password").Default(modules.DefaultFormPass).String()
+	formFailFlag    = app.Flag("form-fail", "http-form: text the response contains when a login is rejected").Default("").String()
+	formSuccessFlag = app.Flag("form-success", "http-form: text the response contains when a login is accepted; takes priority over --form-fail").Default("").String()
+	formExtraFlag   = app.Flag("form-extra", "http-form: further form fields to send, as a query string (e.g. 'csrf=abc&submit=Login')").Default("").String()
+
 	// service filter
 	serviceFilterFlag = app.Flag("service", "Filter services in 'all' mode (comma-separated, e.g. ftp,ssh,smb)").Short('s').Default("").String()
 	// Detected by name in ParseArgs, because it has to work without a command.
@@ -247,6 +255,42 @@ func everyUsernameCarriesRealm(usernameArg, comboArg string) bool {
 	return true
 }
 
+// credentialInputs is what the command line supplied towards a credential set.
+type credentialInputs struct {
+	username, password, combo string
+	defaults, vulns           bool
+	mutation                  bool // any of --user-as-pass, --blank, --reversed
+}
+
+// missingCredentials explains what a module still needs before it can run, or
+// returns "" when the inputs are enough. "all" is not a module and gets the
+// zero Module, which takes the general rule.
+func missingCredentials(command string, module modules.Module, in credentialInputs) string {
+	switch {
+	case module.EnumOnly:
+		// The password is ignored, so requiring -p would only make people
+		// invent one.
+		if in.username == "" && in.combo == "" && !in.defaults {
+			return fmt.Sprintf("%s enumerates accounts and needs --username or --defaults", command)
+		}
+	case module.PasswordOnly:
+		// Likewise for -u where the protocol has no user names.
+		if in.password == "" && in.combo == "" && !in.defaults && !in.vulns {
+			return fmt.Sprintf("%s has no usernames and needs --password, --defaults or --vulns", command)
+		}
+	default:
+		if in.combo == "" && !in.defaults && !in.vulns && !in.mutation && (in.username == "" || in.password == "") {
+			return "provide --username and --password, --combo, --defaults, --vulns, or credential flags (--user-as-pass/--blank/--reversed), try --help"
+		}
+	}
+
+	// Credential mutations are derived from usernames.
+	if in.mutation && in.username == "" && !in.defaults {
+		return "--user-as-pass/--blank/--reversed require --username or --defaults, try --help"
+	}
+	return ""
+}
+
 // runMCPServer serves the Model Context Protocol on stdio.
 //
 // The protocol has sole use of stdout, so the real streams are captured first
@@ -356,23 +400,13 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Enumeration modules ignore the password field, so requiring -p would only
-	// make people invent one.
-	enumOnly := modules.Modules[command].EnumOnly
-
-	// Validate: credentials are required in both modes (unless --combo, --defaults, --vulns, or credential mutation flags are provided)
+	// Validate: the credential flags have to cover what the module reads.
 	hasCredMutation := *userAsPassFlag || *blankFlag || *reversedFlag
-	if enumOnly && *usernameFlag == "" && *comboFlag == "" && !*defaultsFlag {
-		fmt.Fprintf(os.Stderr, "error: %s enumerates accounts and needs --username or --defaults\n", command)
-		os.Exit(1)
-	}
-	if !enumOnly && *comboFlag == "" && !*defaultsFlag && !*vulnsFlag && !hasCredMutation && (*usernameFlag == "" || *passwordFlag == "") {
-		fmt.Fprintln(os.Stderr, "error: provide --username and --password, --combo, --defaults, --vulns, or credential flags (--user-as-pass/--blank/--reversed), try --help")
-		os.Exit(1)
-	}
-	// Credential mutations require usernames
-	if hasCredMutation && *usernameFlag == "" && !*defaultsFlag {
-		fmt.Fprintln(os.Stderr, "error: --user-as-pass/--blank/--reversed require --username or --defaults, try --help")
+	if complaint := missingCredentials(command, modules.Modules[command], credentialInputs{
+		username: *usernameFlag, password: *passwordFlag, combo: *comboFlag,
+		defaults: *defaultsFlag, vulns: *vulnsFlag, mutation: hasCredMutation,
+	}); complaint != "" {
+		fmt.Fprintln(os.Stderr, "error: "+complaint)
 		os.Exit(1)
 	}
 
@@ -460,6 +494,13 @@ func main() {
 
 		Domain:     *domainFlag,
 		ResumeFile: *resumeFlag,
+
+		FormPath:    *formPathFlag,
+		FormUser:    *formUserFlag,
+		FormPass:    *formPassFlag,
+		FormFail:    *formFailFlag,
+		FormSuccess: *formSuccessFlag,
+		FormExtra:   *formExtraFlag,
 	}
 	// try to create scanner
 	s, err := scanner.NewScanner(&options)

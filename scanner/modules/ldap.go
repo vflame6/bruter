@@ -23,11 +23,10 @@ func LDAPHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout ti
 	conn.Start()
 	defer func() { _ = conn.Close() }()
 
-	// Close connection if context is cancelled.
-	go func() {
-		<-ctx.Done()
-		_ = conn.Close()
-	}()
+	// Close the connection if the run is cancelled mid-attempt, and stop
+	// watching for that once this attempt is over: the context outlives it.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 
 	conn.SetTimeout(timeout)
 

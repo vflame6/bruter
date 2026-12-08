@@ -151,8 +151,14 @@ name the default port; a test holds the two together.
 
 `DefaultUsername` / `DefaultPassword` are the pair the reachability probe tries
 first; if it works, it is reported as a finding. Leave them out for a module
-that sets `EnumOnly` or `SkipDefaultCredProbe`, which never submits them. Two
-optional fields add more value than a wordlist ever will:
+that sets `EnumOnly` or `SkipDefaultCredProbe`, which never submits them.
+
+If the protocol has no user names at all (a VNC password, an SNMP community
+string), set `PasswordOnly: true`: the command line then stops asking for `-u`
+and each password is tried once instead of once per username. `EnumOnly: true`
+is the mirror image for a module that only tells you whether an account exists.
+
+Two optional fields add more value than a wordlist ever will:
 
 ```go
 "example": {

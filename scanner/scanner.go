@@ -64,6 +64,14 @@ type Options struct {
 	Vulns               bool   // --vulns: run auth vulnerability checks and protocol default creds only
 	Domain              string // --domain: AD/Kerberos realm, passed to modules via Target.Extra
 
+	// http-form: where the login form goes and how to read the answer.
+	FormPath    string // --form-path
+	FormUser    string // --form-user: name of the username field
+	FormPass    string // --form-pass: name of the password field
+	FormFail    string // --form-fail: text shown for a rejected login
+	FormSuccess string // --form-success: text shown for an accepted login
+	FormExtra   string // --form-extra: further fields, as a query string
+
 	// Spraying
 	Spray              bool          // --spray: lockout-safe campaign, one round per credential group
 	Order              string        // --order: OrderPassword (default) or OrderUser
@@ -318,38 +326,49 @@ func (o *Options) credentialPairs() int64 {
 	return int64(len(o.UsernameList))*int64(len(o.PasswordList)) + int64(len(o.ComboList))
 }
 
-// collapseForEnum reduces the credential set for an enumeration module.
+// collapseCredentials reduces the credential set for a module that reads only
+// one half of a credential.
 //
-// Such a module ignores the password entirely, so a list of N passwords would
-// otherwise probe every account N times and report N identical findings per
-// account. One attempt per account is both correct and all the protocol can
-// tell us.
-func collapseForEnum(opts *Options, module *modules.Module) {
-	if !module.EnumOnly {
-		return
-	}
+// An enumeration module ignores the password, and a module for a protocol with
+// no user names ignores the username. Left alone, a list of N values for the
+// ignored half would repeat every attempt N times and report N identical
+// findings. One attempt per value of the half that matters is both correct and
+// all the protocol can tell us, so the ignored half becomes a single empty
+// string and combo pairs are folded into the list that is kept.
+func collapseCredentials(opts *Options, module *modules.Module) {
+	switch {
+	case module.EnumOnly:
+		users := opts.UsernameList
+		for _, cred := range opts.ComboList {
+			users = append(users[:len(users):len(users)], cred.Username)
+		}
+		opts.UsernameList = distinct(users)
+		opts.PasswordList = []string{""}
+		opts.ComboList = nil
 
-	// Fold combo pairs into the username list: only the account matters.
-	seen := make(map[string]struct{}, len(opts.UsernameList)+len(opts.ComboList))
-	users := make([]string, 0, len(opts.UsernameList)+len(opts.ComboList))
-	for _, user := range opts.UsernameList {
-		if _, dup := seen[user]; dup {
+	case module.PasswordOnly:
+		passwords := opts.PasswordList
+		for _, cred := range opts.ComboList {
+			passwords = append(passwords[:len(passwords):len(passwords)], cred.Password)
+		}
+		opts.UsernameList = []string{""}
+		opts.PasswordList = distinct(passwords)
+		opts.ComboList = nil
+	}
+}
+
+// distinct returns the values in first-seen order with repeats dropped.
+func distinct(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		if _, dup := seen[value]; dup {
 			continue
 		}
-		seen[user] = struct{}{}
-		users = append(users, user)
+		seen[value] = struct{}{}
+		out = append(out, value)
 	}
-	for _, cred := range opts.ComboList {
-		if _, dup := seen[cred.Username]; dup {
-			continue
-		}
-		seen[cred.Username] = struct{}{}
-		users = append(users, cred.Username)
-	}
-
-	opts.UsernameList = users
-	opts.PasswordList = []string{""}
-	opts.ComboList = nil
+	return out
 }
 
 // sshKeyList is the -p value read the way the sshkey module needs it: as key
@@ -553,7 +572,7 @@ func (s *Scanner) Run(ctx context.Context, command, targets string) error {
 
 	// pre-load credentials into memory once
 	s.loadCredentials()
-	collapseForEnum(s.Opts, &c)
+	collapseCredentials(s.Opts, &c)
 
 	// set target count for progress tracking
 	s.TargetCount = int64(count)
@@ -670,8 +689,20 @@ func (s *Scanner) ParallelHandler(ctx context.Context, wg *sync.WaitGroup, modul
 // annotateTarget attaches run options that modules need but cannot reach
 // through the handler signature. Modules read them with Target.GetExtra.
 func (s *Scanner) annotateTarget(target *modules.Target) {
-	if s.Opts.Domain != "" {
-		target.SetExtra(modules.TargetDomainKey, s.Opts.Domain)
+	extras := []struct{ key, value string }{
+		{modules.TargetDomainKey, s.Opts.Domain},
+		{modules.FormPathKey, s.Opts.FormPath},
+		{modules.FormUserKey, s.Opts.FormUser},
+		{modules.FormPassKey, s.Opts.FormPass},
+		{modules.FormFailKey, s.Opts.FormFail},
+		{modules.FormSuccessKey, s.Opts.FormSuccess},
+		{modules.FormExtraKey, s.Opts.FormExtra},
+	}
+	for _, extra := range extras {
+		// An option left empty stays unset, so the module's default applies.
+		if extra.value != "" {
+			target.SetExtra(extra.key, extra.value)
+		}
 	}
 }
 

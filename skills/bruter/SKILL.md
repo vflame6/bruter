@@ -115,6 +115,8 @@ bruter kerberos -t dc01.corp.local --domain corp.local -u users.txt -p pw.txt --
 ```
 
 `-p` is optional for `kerberos-enum` and `smtp-enum`: they ignore the password.
+The reverse holds for `snmp`, `vnc`, `radmin`, `s7` and `cobaltstrike`, whose
+protocols have no user names: give them `-p` alone.
 
 Run `kerberos-enum` first: it is free in lockout terms, it tells you which
 names are real before you spend attempts on them, and it flags accounts with

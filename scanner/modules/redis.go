@@ -40,6 +40,8 @@ func RedisHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout t
 	}
 
 	client := redis.NewClient(options)
+	// The client keeps its connection in a pool until it is closed.
+	defer func() { _ = client.Close() }()
 
 	pingCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

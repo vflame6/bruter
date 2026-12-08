@@ -336,3 +336,37 @@ func TestPipelineVerboseLinesNameTheStageAndOutcome(t *testing.T) {
 		t.Errorf("verbose lines:\n got %q\nwant %q", verbose, want)
 	}
 }
+
+// TestFormOptionsReachTheModule: the http-form module cannot take its settings
+// through the handler signature, so the scanner hands them over on the target.
+func TestFormOptionsReachTheModule(t *testing.T) {
+	s := newTestScanner(&Options{
+		FormPath: "/auth/signin", FormUser: "login", FormPass: "pwd",
+		FormFail: "Invalid credentials", FormSuccess: "Welcome back", FormExtra: "csrf=abc",
+	})
+	target := newTestTarget("127.0.0.1", 80)
+	s.annotateTarget(target)
+
+	want := map[string]string{
+		modules.FormPathKey:    "/auth/signin",
+		modules.FormUserKey:    "login",
+		modules.FormPassKey:    "pwd",
+		modules.FormFailKey:    "Invalid credentials",
+		modules.FormSuccessKey: "Welcome back",
+		modules.FormExtraKey:   "csrf=abc",
+	}
+	for key, value := range want {
+		if got, _ := target.GetExtra(key); got != value {
+			t.Errorf("target extra %q = %q, want %q", key, got, value)
+		}
+	}
+
+	// Options left empty must not shadow the module's own defaults.
+	bare := newTestTarget("127.0.0.1", 80)
+	newTestScanner(&Options{}).annotateTarget(bare)
+	for key := range want {
+		if got, set := bare.GetExtra(key); set {
+			t.Errorf("target extra %q was set to %q although no option was given", key, got)
+		}
+	}
+}

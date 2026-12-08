@@ -48,6 +48,7 @@ var Modules = map[string]Module{
 	"cobaltstrike": {
 		Help:        "Cobalt Strike team server module (port 50050)",
 		DefaultPort: 50050, Handler: CobaltStrikeHandler, DefaultUsername: "", DefaultPassword: "password",
+		PasswordOnly: true,
 	},
 	"clickhouse": {
 		Help:        "ClickHouse native protocol module (port 9000)",
@@ -244,6 +245,7 @@ var Modules = map[string]Module{
 	"radmin": {
 		Help:        "Radmin 2.x module (port 4899)",
 		DefaultPort: 4899, Handler: RadminHandler, DefaultUsername: "", DefaultPassword: "password",
+		PasswordOnly: true,
 	},
 	"redis": {
 		Help:        "Redis module (port 6379)",
@@ -297,6 +299,7 @@ var Modules = map[string]Module{
 	"s7": {
 		Help:        "Siemens S7 PLC password module (port 102)",
 		DefaultPort: 102, Handler: S7Handler, DefaultUsername: "", DefaultPassword: "",
+		PasswordOnly: true,
 		VulnChecks: []VulnCheck{
 			{Name: "no-auth", Handler: S7Handler, Creds: []Credential{
 				{Username: "", Password: ""},
@@ -341,6 +344,7 @@ var Modules = map[string]Module{
 	"snmp": {
 		Help:        "SNMP v1/v2c community string module (port 161 UDP)",
 		DefaultPort: 161, Handler: SNMPHandler, DefaultUsername: "", DefaultPassword: "public",
+		PasswordOnly: true,
 		VulnChecks: []VulnCheck{
 			{Name: "default-community", Handler: SNMPHandler, Creds: []Credential{
 				{Username: "", Password: "public"},
@@ -425,6 +429,7 @@ var Modules = map[string]Module{
 	"vnc": {
 		Help:        "VNC module (port 5900)",
 		DefaultPort: 5900, Handler: VNCHandler, DefaultUsername: "", DefaultPassword: "admin",
+		PasswordOnly: true,
 		VulnChecks: []VulnCheck{
 			{Name: "no-auth", Handler: VNCNoAuthHandler, Creds: []Credential{{}}},
 		},
@@ -479,6 +484,12 @@ type Module struct {
 	// once rather than once per password, and never reports the result as a
 	// recovered credential.
 	EnumOnly bool
+
+	// PasswordOnly marks a module whose protocol has no user names, such as a
+	// VNC password or an SNMP community string: the credential's username is
+	// ignored. The scanner then tries each password once instead of once per
+	// username, and the command line does not ask for --username.
+	PasswordOnly bool
 
 	// SkipDefaultCredProbe suppresses the default-credential attempt inside
 	// the reachability probe. Set it where that attempt would spend a real

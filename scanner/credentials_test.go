@@ -1,11 +1,13 @@
 package scanner
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/vflame6/bruter/scanner/modules"
 	"github.com/vflame6/bruter/wordlists"
@@ -196,5 +198,92 @@ func TestCredentialPairsCountsTheMatrixPlusComboPairs(t *testing.T) {
 	}
 	if got := opts.credentialPairs(); got != 7 {
 		t.Errorf("credentialPairs() = %d, want 7 (3 users x 2 passwords + 1 combo)", got)
+	}
+}
+
+// A protocol with no user names (a VNC password, an SNMP community string)
+// ignores the username, so each password is worth exactly one attempt however
+// many usernames were loaded.
+func TestCollapseCredentialsForAPasswordOnlyModule(t *testing.T) {
+	opts := &Options{
+		UsernameList: []string{"root", "admin"},
+		PasswordList: []string{"p1", "p2", "p1"},
+		ComboList:    []modules.Credential{pair("svc", "p3"), pair("ops", "p2")},
+	}
+	collapseCredentials(opts, &modules.Module{PasswordOnly: true})
+
+	if want := []string{""}; !reflect.DeepEqual(opts.UsernameList, want) {
+		t.Errorf("usernames = %q, want one empty username", opts.UsernameList)
+	}
+	if want := []string{"p1", "p2", "p3"}; !reflect.DeepEqual(opts.PasswordList, want) {
+		t.Errorf("passwords = %q, want %q", opts.PasswordList, want)
+	}
+	if opts.ComboList != nil {
+		t.Errorf("combo pairs = %+v, want none: their passwords were folded into the list", opts.ComboList)
+	}
+}
+
+func TestCollapseCredentialsForAnEnumerationModule(t *testing.T) {
+	opts := &Options{
+		UsernameList: []string{"alice", "bob", "alice"},
+		PasswordList: []string{"p1", "p2"},
+		ComboList:    []modules.Credential{pair("carol", "p3"), pair("bob", "p4")},
+	}
+	collapseCredentials(opts, &modules.Module{EnumOnly: true})
+
+	if want := []string{"alice", "bob", "carol"}; !reflect.DeepEqual(opts.UsernameList, want) {
+		t.Errorf("usernames = %q, want %q", opts.UsernameList, want)
+	}
+	if want := []string{""}; !reflect.DeepEqual(opts.PasswordList, want) {
+		t.Errorf("passwords = %q, want one empty password", opts.PasswordList)
+	}
+	if opts.ComboList != nil {
+		t.Errorf("combo pairs = %+v, want none", opts.ComboList)
+	}
+}
+
+func TestCollapseCredentialsLeavesOrdinaryModulesAlone(t *testing.T) {
+	opts := &Options{
+		UsernameList: []string{"root", "root"},
+		PasswordList: []string{"p1"},
+		ComboList:    []modules.Credential{pair("svc", "p3")},
+	}
+	collapseCredentials(opts, &modules.Module{})
+
+	if len(opts.UsernameList) != 2 || len(opts.PasswordList) != 1 || len(opts.ComboList) != 1 {
+		t.Errorf("credentials were changed for a module that uses both fields: %+v", opts)
+	}
+}
+
+// TestRunTriesEachPasswordOnceForAPasswordOnlyModule goes through Run, the way
+// `bruter vnc -p passwords.txt` does: no usernames at all.
+func TestRunTriesEachPasswordOnceForAPasswordOnlyModule(t *testing.T) {
+	rec := &recorder{}
+	registerTestModule(t, "runtest-passwordonly", modules.Module{
+		DefaultPort: 9, Handler: rec.handler(), DefaultPassword: "factory",
+		PasswordOnly: true,
+	})
+
+	s := newSprayScanner(&Options{
+		Parallel: 1, Threads: 1, Timeout: time.Second, NoStats: true,
+		Passwords: writeList(t, "passwords.txt", "p1\np2\n"),
+		// Built-in usernames must not multiply the attempts either.
+		Defaults: true,
+	})
+	if err := s.Run(context.Background(), "runtest-passwordonly", "127.0.0.1:9"); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	tried := map[string]int{}
+	for _, attempt := range rec.snapshot() {
+		if attempt.Username != "" {
+			t.Fatalf("a username was sent to a module that has none: %+v", attempt)
+		}
+		tried[attempt.Password]++
+	}
+	for _, password := range []string{"p1", "p2"} {
+		if tried[password] != 1 {
+			t.Errorf("password %q was tried %d time(s), want 1", password, tried[password])
+		}
 	}
 }
