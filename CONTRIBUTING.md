@@ -36,6 +36,9 @@ CI additionally runs `go test -race ./...`, `govulncheck`, and
 `goreleaser check --config .github/goreleaser.yaml`. It builds and tests on
 Linux and Windows against the Go floor and current stable.
 
+CI does not run the scripts in `tests/`. Those you run yourself, all of them,
+before you submit anything: see [Testing](#testing).
+
 ## Repository layout
 
 | Path | What lives there |
@@ -51,6 +54,39 @@ Linux and Windows against the Go floor and current stable.
 | `wordlists/` | Embedded default wordlists (`--defaults`) |
 | `skills/bruter/` | Agent skill published for `npx skills add` |
 | `tests/` | Docker-based integration scripts, one per module (`addc.sh` covers the four Active Directory ones) |
+
+## Testing
+
+There are two kinds of tests, and they do not overlap.
+
+**Go tests** (`go test ./...`) cover what can be verified without a remote
+party: command-line validation, how the scanner schedules and counts attempts
+(with stub handlers), the `--resume` checkpoint, output formats, scan-file
+parsing, the module registry. They open no sockets. Do not write a Go test
+that stands in for a network service: no fake server, no canned reply, no
+hard-coded status code or error text that a server "would" send. A test like
+that checks the assumption it was written from, not the service.
+
+**The scripts in `tests/`** cover everything a module does on the wire. Each
+starts the real service in a local container, runs bruter against it and
+asserts on what bruter reports. They are the only tests of `scanner/modules`:
+a handler has no Go test.
+
+**Run the full `tests/` suite before you submit anything**, whatever the
+change: a pull request, a commit to `main`, a release. A change to the
+scanner, the dialer or a shared helper can break any module, and CI does not
+run the scripts (they need Docker):
+
+```shell
+go build -o bruter .
+for script in tests/*.sh; do
+    [ "$script" = tests/lib.sh ] && continue
+    BRUTER_BIN=./bruter "$script" >/dev/null 2>&1 && echo "PASS $script" || echo "FAIL $script"
+done
+```
+
+Every script has to pass. With the images already pulled that takes about ten
+minutes; run a failing script on its own to see what it says.
 
 ---
 
@@ -160,9 +196,9 @@ with `false, nil`, or every password of the list becomes a hit.
 Other expectations:
 
 - Respect `ctx` cancellation — the handler must return promptly on Ctrl+C.
-- Set a deadline from `timeout` on every connection. A registered handler
-  that waits forever on a host which accepts the connection and never answers
-  fails `TestEveryHandlerGivesUpOnASilentServer`.
+- Set a deadline from `timeout` on every connection. A host that accepts the
+  connection and never answers must cost a worker its timeout and no more, or
+  one such host holds the run for good.
 - One connection per attempt, closed with `defer`; no package-level state.
 - Handlers run concurrently on the same `*Target`. Use `target.SetExtra` /
   `target.GetExtra` for data discovered during probing, never a bare field.
@@ -235,6 +271,8 @@ So that `bruter all -n scan.xml` picks the service up:
 
 ### 4. Update the tests
 
+- The handler gets no Go test: its test is the script of the next step (see
+  [Testing](#testing)).
 - `parser/golden_test.go` asserts every `serviceMap` value resolves to a real
   module, so a typo there fails the build rather than silently dropping targets.
   There is nothing to add for it.
@@ -284,10 +322,10 @@ after a few wrong passwords (run with `-c 1` so that the order is the
 list's). `expect_said` and `expect_not_said` check what the console told the
 operator, such as the count of what was not tested.
 
-These are not run by CI (they need Docker) but they are how a reviewer
-verifies the module actually works, and they find what tests against a
-scripted server cannot: a module can pass every unit test and still never log
-on to the real thing. Say in the pull request which script you ran.
+The script is the module's test, and the only one: nothing but the real
+service says whether a module logs on to the real thing. CI does not run the
+scripts (they need Docker), so they are run by hand, the new one and all the
+others with it.
 
 ```shell
 tests/example.sh                      # tests the working tree, with `go run .`
@@ -305,6 +343,8 @@ New modules go in the module table, under the category that fits.
 - One logical change per pull request.
 - `gofmt -l .` prints nothing; `go vet`, `go test ./...` and `golangci-lint run`
   are clean.
+- The full `tests/` suite passes on your change, whatever the change was (see
+  [Testing](#testing)). Say so in the pull request.
 - Describe how you tested it. For a module, that means the service you ran it
   against.
 - Protocol quirks and magic byte sequences deserve a comment with a reference
