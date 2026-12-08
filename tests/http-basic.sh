@@ -1,29 +1,16 @@
-#!/bin/bash
-# HTTP Basic Auth test using nginx
-cat > /tmp/bruter-nginx.conf << 'EOF'
-events {}
-http {
-    server {
-        listen 8888;
-        location / {
-            auth_basic "Restricted";
-            auth_basic_user_file /etc/nginx/.htpasswd;
-            return 200 "OK";
-        }
-    }
-}
-EOF
+#!/usr/bin/env bash
+# HTTP Basic authentication on nginx: admin / 12345678.
 
-# Generate htpasswd: admin:12345678
-docker run --rm httpd:2.4 htpasswd -nb admin 12345678 > /tmp/bruter-htpasswd
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-docker run -d --name nginx-basic-auth -p 127.0.0.1:8888:8888 \
-  -v /tmp/bruter-nginx.conf:/etc/nginx/nginx.conf:ro \
-  -v /tmp/bruter-htpasswd:/etc/nginx/.htpasswd:ro \
-  nginx:alpine
+# The page is the stock one, a file. A "return 200" would answer before nginx
+# got as far as checking the password.
+start_container web 80 nginx:alpine sh -c '
+	echo "admin:{PLAIN}12345678" >/etc/nginx/htpasswd
+	echo "auth_basic restricted; auth_basic_user_file /etc/nginx/htpasswd;" >/etc/nginx/conf.d/auth.conf
+	exec nginx -g "daemon off;"'
+wait_exec web curl -fsS -u admin:12345678 http://127.0.0.1/
+addr="$(container_addr web)"
 
-sleep 3
-go run . http-basic -u tests/usernames.txt -p tests/passwords.txt -t 127.0.0.1:8888 -D
-
-docker rm -f nginx-basic-auth
-rm -f /tmp/bruter-nginx.conf /tmp/bruter-htpasswd
+run_bruter http-basic -t "$addr" -u "$USERNAMES" -p "$PASSWORDS"
+expect_only "[http-basic] $addr [admin] [12345678]"

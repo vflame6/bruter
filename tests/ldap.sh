@@ -1,13 +1,19 @@
-#!/bin/bash
-# LDAP test using OpenLDAP
-docker run -d --name openldap-bruter -p 127.0.0.1:389:389 \
-  -e LDAP_ADMIN_USERNAME=admin \
-  -e LDAP_ADMIN_PASSWORD=12345678 \
-  -e LDAP_ROOT=dc=example,dc=org \
-  bitnami/openldap:latest
+#!/usr/bin/env bash
+# LDAP simple bind on OpenLDAP: cn=admin,dc=example,dc=org / 12345678.
 
-sleep 5
-# LDAP bind DN format: cn=admin,dc=example,dc=org
-go run . ldap -u tests/usernames.txt -p tests/passwords.txt -t 127.0.0.1 -D
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-docker rm -f openldap-bruter
+admin="cn=admin,dc=example,dc=org"
+start_container ldap 389 -e LDAP_INIT_ORG_DN=dc=example,dc=org -e LDAP_INIT_ROOT_USER_DN="$admin" \
+	-e LDAP_INIT_ROOT_USER_PW=12345678 vegardit/openldap:latest
+# Over TCP: while the image sets the directory up, slapd has a socket only.
+wait_exec ldap ldapwhoami -x -H ldap://127.0.0.1 -D "$admin" -w 12345678
+addr="$(container_addr ldap)"
+
+# The module binds with the name as given, so it has to be a DN.
+run_bruter ldap -t "$addr" -u "$admin" -p "$PASSWORDS"
+expect_only "[ldap] $addr [$admin] [12345678]"
+
+# OpenLDAP accepts an anonymous bind unless it is told not to.
+run_bruter ldap --vulns -t "$addr"
+expect_only "[anonymous-bind] $addr [] []"

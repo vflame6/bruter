@@ -216,10 +216,12 @@ func (p *ProxyAwareDialer) DialTLSContext(ctx context.Context, network, addr str
 
 	tlsConn := tls.Client(conn, config)
 
-	// Use context deadline if available, otherwise use timeout
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		deadline = time.Now().Add(p.timeout)
+	// The handshake gets the dialer's timeout, or what is left of the
+	// context's deadline if that is sooner. A run's own deadline can be an
+	// hour away, which is no limit for one handshake.
+	deadline := time.Now().Add(p.timeout)
+	if limit, ok := ctx.Deadline(); ok && limit.Before(deadline) {
+		deadline = limit
 	}
 
 	if err := tlsConn.SetDeadline(deadline); err != nil {
@@ -248,6 +250,10 @@ func (p *ProxyAwareDialer) DialAutoContext(ctx context.Context, network, addr st
 	return p.DialContext(ctx, network, addr)
 }
 
-func (p *ProxyAwareDialer) Timeout() time.Duration {
-	return p.timeout
+// Direct reports whether connections are made straight from this host, from
+// the source address the system picks: no proxy and no interface is set. A
+// module whose library opens its own connections must not run otherwise, or
+// its logons would leave from an address the operator did not choose.
+func (p *ProxyAwareDialer) Direct() bool {
+	return !p.proxied && p.localAddr == nil
 }

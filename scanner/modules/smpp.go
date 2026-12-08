@@ -2,7 +2,6 @@ package modules
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -30,12 +29,10 @@ func SMPPHandler(ctx context.Context, d *utils.ProxyAwareDialer, timeout time.Du
 		SystemType: "",
 	}
 
-	// Create dialer based on secure flag
-	var dialer gosmpp.Dialer
-	if target.Encryption {
-		dialer = createTLSSMPPDialer(ctx, d)
-	} else {
-		dialer = createNonTLSSMPPDialer(ctx, d)
+	// TLS for SMPP wraps the whole session, so the target's flag settles how
+	// to dial.
+	dialer := func(smsc string) (net.Conn, error) {
+		return d.DialAutoContext(ctx, "tcp", smsc, target.Encryption)
 	}
 
 	// Session settings - minimal for connection check
@@ -75,45 +72,8 @@ func SMPPHandler(ctx context.Context, d *utils.ProxyAwareDialer, timeout time.Du
 	return true, nil
 }
 
-// createTLSSMPPDialer creates a TLS dialer with InsecureSkipVerify enabled.
-func createTLSSMPPDialer(ctx context.Context, d *utils.ProxyAwareDialer) gosmpp.Dialer {
-	return func(addr string) (net.Conn, error) {
-		conn, err := d.DialContext(ctx, "tcp", addr)
-		if err != nil {
-			return nil, err
-		}
-
-		tlsConfig := utils.GetTLSConfig()
-
-		tlsConn := tls.Client(conn, tlsConfig)
-
-		if err := tlsConn.SetDeadline(time.Now().Add(d.Timeout())); err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-
-		if err := tlsConn.Handshake(); err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-
-		if err := tlsConn.SetDeadline(time.Time{}); err != nil {
-			_ = tlsConn.Close()
-			return nil, err
-		}
-
-		return tlsConn, nil
-	}
-}
-
-// createNonTLSSMPPDialer creates a plain TCP dialer with timeout.
-func createNonTLSSMPPDialer(ctx context.Context, d *utils.ProxyAwareDialer) gosmpp.Dialer {
-	return func(addr string) (net.Conn, error) {
-		return d.DialContext(ctx, "tcp", addr)
-	}
-}
-
-// classifySMPPError categorizes the error into TLS, Auth, or Connection error.
+// classifySMPPError wraps an authentication error in ErrSMPPAuth and returns
+// any other error as it is.
 func classifySMPPError(err error) error {
 	if err == nil {
 		return nil

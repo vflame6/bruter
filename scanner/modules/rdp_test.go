@@ -295,7 +295,7 @@ func (f *fakeNLA) serve(raw net.Conn) {
 
 	serverChallenge := make([]byte, 8)
 	_, _ = rand.Read(serverChallenge)
-	challenge := f.challengeMessage(clientFlags, serverChallenge)
+	challenge := ntlmChallengeMessage(clientFlags&^f.withoutFlags, serverChallenge)
 	writeWireTSRequest(conn, wireTSRequest{Version: f.credSSPVersion, NegoTokens: []wireNegoToken{{challenge}}})
 
 	// AUTHENTICATE and the public-key binding in.
@@ -420,11 +420,10 @@ func avPair(id uint16, value []byte) []byte {
 	return append(out, value...)
 }
 
-// challengeMessage builds a CHALLENGE_MESSAGE (MS-NLMP 2.2.1.2) the way a
-// current Windows server does: every flag the client asked for, unless the
-// test has this server turn some down, and target information that includes a
-// timestamp.
-func (f *fakeNLA) challengeMessage(clientFlags uint32, serverChallenge []byte) []byte {
+// ntlmChallengeMessage builds a CHALLENGE_MESSAGE (MS-NLMP 2.2.1.2) the way a
+// current Windows server does: every flag the client asked for, and target
+// information that includes a timestamp.
+func ntlmChallengeMessage(clientFlags uint32, serverChallenge []byte) []byte {
 	targetName := utf16le("FAKERDP")
 
 	var info []byte
@@ -440,7 +439,7 @@ func (f *fakeNLA) challengeMessage(clientFlags uint32, serverChallenge []byte) [
 	binary.LittleEndian.PutUint16(msg[12:], uint16(len(targetName)))
 	binary.LittleEndian.PutUint16(msg[14:], uint16(len(targetName)))
 	binary.LittleEndian.PutUint32(msg[16:], headerLen)
-	binary.LittleEndian.PutUint32(msg[20:], clientFlags&^f.withoutFlags|0x00800000|0x00020000) // + TARGET_INFO, TARGET_TYPE_SERVER
+	binary.LittleEndian.PutUint32(msg[20:], clientFlags|0x00800000|0x00020000) // + TARGET_INFO, TARGET_TYPE_SERVER
 	copy(msg[24:], serverChallenge)
 	binary.LittleEndian.PutUint16(msg[40:], uint16(len(info)))
 	binary.LittleEndian.PutUint16(msg[42:], uint16(len(info)))
@@ -471,71 +470,99 @@ func field(msg []byte, at int) ([]byte, bool) {
 	return msg[offset : offset+length], true
 }
 
-// checkLogon verifies an AUTHENTICATE_MESSAGE (MS-NLMP 2.2.1.3) against the
-// account this server knows, the way MS-NLMP 3.3.2 prescribes. It returns the
-// session key the two sides now share.
-func (f *fakeNLA) checkLogon(negotiate, challenge, authenticate, serverChallenge []byte) (exportedKey []byte, flags uint32, ok bool) {
+// ntlmLogonSeen is what a server learns from an AUTHENTICATE_MESSAGE
+// (MS-NLMP 2.2.1.3) when it checks it against an account's password.
+type ntlmLogonSeen struct {
+	account     string   // "DOMAIN\user" as the client named it
+	ok          bool     // the response proves knowledge of the password
+	exportedKey []byte   // the session key both sides now share
+	flags       uint32   // the flags the client settled on
+	problems    []string // departures from what a client of a current server must send
+}
+
+// verifyNTLMLogon checks an AUTHENTICATE_MESSAGE the way MS-NLMP 3.3.2
+// prescribes, for the one account a fake server knows. It is derived from the
+// specification, independently of the code under test.
+func verifyNTLMLogon(user, password string, negotiate, challenge, authenticate, serverChallenge []byte) ntlmLogonSeen {
+	var seen ntlmLogonSeen
+	problem := func(format string, args ...any) {
+		seen.problems = append(seen.problems, fmt.Sprintf(format, args...))
+	}
+
 	if !bytes.HasPrefix(authenticate, []byte("NTLMSSP\x00\x03\x00\x00\x00")) || len(authenticate) < 88 {
-		f.problem("second token is not an NTLM AUTHENTICATE: % x", authenticate)
-		return nil, 0, false
+		problem("second token is not an NTLM AUTHENTICATE: % x", authenticate)
+		return seen
 	}
 	lmResponse, ok1 := field(authenticate, 12)
 	ntResponse, ok2 := field(authenticate, 20)
 	domain, ok3 := field(authenticate, 28)
-	user, ok4 := field(authenticate, 36)
+	name, ok4 := field(authenticate, 36)
 	_, ok5 := field(authenticate, 44)
 	encryptedKey, ok6 := field(authenticate, 52)
 	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 {
-		f.problem("an AUTHENTICATE field points outside the message or into its 88-byte header")
-		return nil, 0, false
+		problem("an AUTHENTICATE field points outside the message or into its 88-byte header")
+		return seen
 	}
-	flags = binary.LittleEndian.Uint32(authenticate[60:])
-
-	f.mu.Lock()
-	f.logons = append(f.logons, fromUTF16LE(domain)+`\`+fromUTF16LE(user))
-	f.mu.Unlock()
+	seen.flags = binary.LittleEndian.Uint32(authenticate[60:])
+	seen.account = fromUTF16LE(domain) + `\` + fromUTF16LE(name)
 
 	if len(ntResponse) < 16+28 {
-		f.problem("NtChallengeResponse is %d bytes, too short for NTLMv2", len(ntResponse))
-		return nil, 0, false
+		problem("NtChallengeResponse is %d bytes, too short for NTLMv2", len(ntResponse))
+		return seen
 	}
 	if !bytes.Equal(lmResponse, make([]byte, 24)) {
-		f.problem("LmChallengeResponse must be 24 zero bytes when the challenge carries a timestamp, got % x", lmResponse)
+		problem("LmChallengeResponse must be 24 zero bytes when the challenge carries a timestamp, got % x", lmResponse)
 	}
 
 	// NTOWFv2, then the proof over the server challenge and the client's blob.
 	ntHash := md4.New()
-	ntHash.Write(utf16le(f.password))
-	responseKey := hmacMD5Sum(ntHash.Sum(nil), utf16le(strings.ToUpper(fromUTF16LE(user))), domain)
+	ntHash.Write(utf16le(password))
+	responseKey := hmacMD5Sum(ntHash.Sum(nil), utf16le(strings.ToUpper(fromUTF16LE(name))), domain)
 	proof, blob := ntResponse[:16], ntResponse[16:]
-	if !strings.EqualFold(fromUTF16LE(user), f.user) || !bytes.Equal(proof, hmacMD5Sum(responseKey, serverChallenge, blob)) {
-		return nil, 0, false
+	if !strings.EqualFold(fromUTF16LE(name), user) || !bytes.Equal(proof, hmacMD5Sum(responseKey, serverChallenge, blob)) {
+		return seen
 	}
 
 	sessionBaseKey := hmacMD5Sum(responseKey, proof)
-	exportedKey = sessionBaseKey
-	if flags&0x40000000 != 0 { // NEGOTIATE_KEY_EXCH
+	seen.exportedKey = sessionBaseKey
+	if seen.flags&0x40000000 != 0 { // NEGOTIATE_KEY_EXCH
 		if len(encryptedKey) != 16 {
-			f.problem("key exchange was negotiated but EncryptedRandomSessionKey is %d bytes", len(encryptedKey))
-			return nil, 0, false
+			problem("key exchange was negotiated but EncryptedRandomSessionKey is %d bytes", len(encryptedKey))
+			return seen
 		}
 		cipher, _ := rc4.NewCipher(sessionBaseKey)
-		exportedKey = make([]byte, 16)
-		cipher.XORKeyStream(exportedKey, encryptedKey)
+		seen.exportedKey = make([]byte, 16)
+		cipher.XORKeyStream(seen.exportedKey, encryptedKey)
 	}
 
 	// The blob says whether a MIC is present (MsvAvFlags, bit 2), and a client
 	// that was sent a timestamp is expected to provide one.
 	if !blobClaimsMIC(blob) {
-		f.problem("the client was sent a timestamp but its response does not announce a MIC")
+		problem("the client was sent a timestamp but its response does not announce a MIC")
 	} else {
 		zeroed := append([]byte(nil), authenticate...)
 		copy(zeroed[72:88], make([]byte, 16))
-		if want := hmacMD5Sum(exportedKey, negotiate, challenge, zeroed); !bytes.Equal(authenticate[72:88], want) {
-			f.problem("MIC = % x, want % x", authenticate[72:88], want)
+		if want := hmacMD5Sum(seen.exportedKey, negotiate, challenge, zeroed); !bytes.Equal(authenticate[72:88], want) {
+			problem("MIC = % x, want % x", authenticate[72:88], want)
 		}
 	}
-	return exportedKey, flags, true
+	seen.ok = true
+	return seen
+}
+
+// checkLogon verifies the client's logon against the account this server
+// knows, and holds the client to everything the protocol asks of it.
+func (f *fakeNLA) checkLogon(negotiate, challenge, authenticate, serverChallenge []byte) (exportedKey []byte, flags uint32, ok bool) {
+	seen := verifyNTLMLogon(f.user, f.password, negotiate, challenge, authenticate, serverChallenge)
+
+	f.mu.Lock()
+	f.problems = append(f.problems, seen.problems...)
+	if seen.account != "" {
+		f.logons = append(f.logons, seen.account)
+	}
+	f.mu.Unlock()
+
+	return seen.exportedKey, seen.flags, seen.ok
 }
 
 func blobClaimsMIC(blob []byte) bool {

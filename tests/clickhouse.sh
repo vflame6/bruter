@@ -1,10 +1,14 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# ClickHouse, twice: one server whose default user has no password and one
+# where it has the password 12345678.
 
-docker run -d -p 127.0.0.1:9000:9000 -e CLICKHOUSE_SKIP_USER_SETUP=1 --name default-clickhouse-server clickhouse/clickhouse-server
-docker run -d -p 127.0.0.1:10000:9000 -e CLICKHOUSE_PASSWORD=12345678 --name password-clickhouse-server clickhouse/clickhouse-server
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-sleep 5
-go run . clickhouse -u tests/usernames.txt -p tests/passwords.txt -t tmp/targets-clickhouse.txt -D
+start_container open 9000 -e CLICKHOUSE_SKIP_USER_SETUP=1 clickhouse/clickhouse-server
+start_container auth 9000 -e CLICKHOUSE_PASSWORD=12345678 clickhouse/clickhouse-server
+wait_exec open clickhouse-client --query 'SELECT 1'
+wait_exec auth clickhouse-client --password 12345678 --query 'SELECT 1'
+open="$(container_addr open)" auth="$(container_addr auth)"
 
-docker rm -f default-clickhouse-server
-docker rm -f password-clickhouse-server
+run_bruter clickhouse -t "$open,$auth" -u "$USERNAMES" -p "$PASSWORDS"
+expect_only "[clickhouse] $open [default] []" "[clickhouse] $auth [default] [12345678]"

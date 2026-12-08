@@ -3,41 +3,39 @@ package modules
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"strings"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql" // register mysql driver
+	"github.com/go-sql-driver/mysql"
 	"github.com/vflame6/bruter/utils"
 )
 
 // MySQLHandler is an implementation of ModuleHandler for MySQL service.
 func MySQLHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
-	addr := target.Addr()
-
-	dsn := fmt.Sprintf("%s:%s@tcp(%s)/", credential.Username, credential.Password, addr)
+	// A configuration, not a DSN string: the credential then needs no
+	// escaping, and the driver can be handed the dialer.
+	config := mysql.NewConfig()
+	config.User, config.Passwd = credential.Username, credential.Password
+	config.Net, config.Addr = "tcp", target.Addr()
+	config.DialFunc = dialer.DialContext
 	if target.Encryption {
-		dsn += "?tls=skip-verify"
+		config.TLSConfig = "skip-verify"
 	}
 
-	db, err := sql.Open("mysql", dsn)
+	connector, err := mysql.NewConnector(config)
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = db.Close() }()
-
+	db := sql.OpenDB(connector)
 	db.SetConnMaxLifetime(timeout)
 
-	pingCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	return pingSQL(ctx, db, timeout, mysqlRefused)
+}
 
-	if err = db.PingContext(pingCtx); err == nil {
-		return true, nil
-	}
-
+// mysqlRefused reports whether a failed ping is MySQL turning the credential
+// down, which it does with error 1045, "Access denied for user". It reads the
+// error whether or not the ping's time was up when it came back.
+func mysqlRefused(err error, _ bool) bool {
 	msg := strings.ToLower(err.Error())
-	if strings.Contains(msg, "access denied") || strings.Contains(msg, "1045") {
-		return false, nil
-	}
-	return false, err
+	return strings.Contains(msg, "access denied") || strings.Contains(msg, "1045")
 }

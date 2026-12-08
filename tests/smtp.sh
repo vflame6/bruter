@@ -1,10 +1,13 @@
-#!/bin/bash
-# SMTP test using GreenMail (supports SMTP on 3025, IMAP on 3143, POP3 on 3110)
-docker run -d --name greenmail -p 127.0.0.1:3025:3025 -p 127.0.0.1:3143:3143 -p 127.0.0.1:3110:3110 \
-  -e GREENMAIL_OPTS='-Dgreenmail.setup.test.all -Dgreenmail.users=testuser:12345678' \
-  greenmail/standalone:2.1.2
+#!/usr/bin/env bash
+# SMTP AUTH on GreenMail: admin / 12345678.
 
-sleep 5
-go run . smtp -u tests/usernames.txt -p tests/passwords.txt -t 127.0.0.1:3025 -D
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-docker rm -f greenmail
+# GreenMail listens on the loopback interface only unless told otherwise.
+options='-Dgreenmail.setup.test.smtp -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.users=admin:12345678'
+start_container mail 3025 -e GREENMAIL_OPTS="$options" greenmail/standalone:2.1.2
+wait_banner mail '^220 '
+addr="$(container_addr mail)"
+
+run_bruter smtp -t "$addr" -u "$USERNAMES" -p "$PASSWORDS"
+expect_only "[smtp] $addr [admin] [12345678]"

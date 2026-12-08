@@ -1,18 +1,15 @@
 #!/usr/bin/env bash
+# etcd with authentication enabled: root / password.
 
-export PASSWORD="password"
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-CONTAINER_ID=$(docker run -d --rm -p 127.0.0.1:2379:2379 \
-  --name etcd quay.io/coreos/etcd:v3.5.21 etcd \
-  --initial-advertise-peer-urls http://0.0.0.0:2380 --listen-peer-urls http://0.0.0.0:2380 \
-  --advertise-client-urls http://0.0.0.0:2379 --listen-client-urls http://0.0.0.0:2379 \
-  --initial-cluster node1=http://0.0.0.0:2380 \
-  --name node1)
+start_container etcd 2379 quay.io/coreos/etcd:v3.5.21 etcd \
+	--listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://0.0.0.0:2379
+wait_exec etcd etcdctl endpoint health
+container_exec etcd etcdctl user add root:password
+container_exec etcd etcdctl user grant-role root root
+container_exec etcd etcdctl auth enable
+addr="$(container_addr etcd)"
 
-sleep 5
-docker run --rm -it --net=host -e ETCDCTL_API=3 quay.io/coreos/etcd:v3.5.21 etcdctl --endpoints http://0.0.0.0:2379 user add "root:${PASSWORD}"
-docker run --rm -it --net=host -e ETCDCTL_API=3 quay.io/coreos/etcd:v3.5.21 etcdctl --endpoints http://0.0.0.0:2379 auth enable --user "root:${PASSWORD}"
-
-go run . etcd -u tests/usernames.txt -p tests/passwords.txt -t 127.0.0.1 -D
-
-docker rm -f $CONTAINER_ID
+run_bruter etcd -t "$addr" -u "$USERNAMES" -p "$PASSWORDS"
+expect_only "[etcd] $addr [root] [password]"

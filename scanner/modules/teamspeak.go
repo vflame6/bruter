@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -34,8 +35,12 @@ func TeamSpeakHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeo
 		return false, fmt.Errorf("not a TS3 server: %q", strings.TrimSpace(line1))
 	}
 
-	// Read second banner line (welcome message) — discard.
-	_, _ = reader.ReadString('\n')
+	// The second line is the welcome message, unless the server has banned
+	// the client's address: then it is an error line, and all there is.
+	line2, _ := reader.ReadString('\n')
+	if id, message, found := ts3Error(line2); found && id != 0 {
+		return false, fmt.Errorf("teamspeak: %s", message)
+	}
 
 	// Send login command.
 	if _, err = fmt.Fprintf(conn, "login %s %s\n", credential.Username, credential.Password); err != nil {
@@ -59,12 +64,42 @@ func TeamSpeakHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeo
 	}
 	response := strings.Join(respLines, " ")
 
+	// Every command is answered with an error line; its id is the verdict.
+	const invalidLogin = 520 // "invalid loginname or password"
+	id, message, found := ts3Error(response)
 	switch {
-	case strings.Contains(response, "error id=0 msg=ok"):
+	case !found:
+		return false, fmt.Errorf("unexpected TS3 response: %s", response)
+	case id == 0:
 		return true, nil
-	case strings.Contains(response, "error id="):
+	case id == invalidLogin:
 		return false, nil
 	default:
-		return false, fmt.Errorf("unexpected TS3 response: %s", response)
+		// A ban for too many wrong passwords, flood protection: the server
+		// answers every login alike now, whatever the password.
+		return false, fmt.Errorf("teamspeak: %s", message)
 	}
+}
+
+// ts3Error reads the error line that ends a ServerQuery reply:
+// "error id=<number> msg=<text> [extra_msg=<text>]", in which a space is
+// written as "\s". It returns the id and the text.
+func ts3Error(reply string) (id int, message string, found bool) {
+	_, line, found := strings.Cut(reply, "error id=")
+	if !found {
+		return 0, "", false
+	}
+	digits, rest, _ := strings.Cut(line, " ")
+	id, err := strconv.Atoi(strings.TrimSpace(digits))
+	if err != nil {
+		return 0, "", false
+	}
+
+	var parts []string
+	for field := range strings.FieldsSeq(rest) {
+		if _, text, ok := strings.Cut(field, "msg="); ok {
+			parts = append(parts, strings.ReplaceAll(text, `\s`, " "))
+		}
+	}
+	return id, strings.Join(parts, ": "), true
 }

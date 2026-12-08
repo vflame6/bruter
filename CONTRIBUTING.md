@@ -77,6 +77,10 @@ func ModuleHandler(
 Always dial through the supplied `dialer` (never `net.Dial` directly) so
 `--proxy`, `--iface` and `--timeout` keep working. `scanner/modules/socks5.go`
 is a good short reference; `ftp.go` shows TLS auto-detection.
+A client library that can only open connections itself is the one exception,
+and a narrow one: the handler then has to decline when `dialer.Direct()` is
+false (see `scanner/modules/firebird.go`), because the alternative is logons
+that leave from an address the operator did not choose.
 
 ```go
 package modules
@@ -195,10 +199,11 @@ So that `bruter all -n scan.xml` picks the service up:
 - `parser/golden_test.go` asserts every `serviceMap` value resolves to a real
   module, so a typo there fails the build rather than silently dropping targets.
   There is nothing to add for it.
-- If you set `PasswordOnly`, add the module to the list in
-  `TestPasswordOnlyModulesAreTheOnesWithoutUserNames` (`main_test.go`). The
-  list is there so that the flag, which changes what the command line asks
-  for, is never set or dropped by accident.
+- If you set `PasswordOnly` or `UsernameOnly`, add the module to the list in
+  `TestPasswordOnlyModulesAreTheOnesWithoutUserNames` or
+  `TestUsernameOnlyModulesAreTheOnesWithoutPasswords` (`main_test.go`). The
+  lists are there so that these flags, which change what the command line
+  asks for, are never set or dropped by accident.
 - If you extended a sample scan in `parser/testdata/`, regenerate the expected
   output and **read the diff** before committing it:
 
@@ -209,20 +214,38 @@ So that `bruter all -n scan.xml` picks the service up:
 
 ### 5. Add an integration script
 
-`tests/<name>.sh`, following the existing pattern: start the service in Docker,
-run the module against it, tear the container down.
+`tests/<name>.sh` starts the real service in a local container, runs the
+module against it and asserts on the result lines. `tests/lib.sh` does the
+plumbing: the container is published on `127.0.0.1` only, on a port Docker
+picks, and is removed when the script exits.
 
 ```shell
-#!/bin/bash
-docker run -d -p 127.0.0.1:1234:1234 --name example-server some/image
-sleep 5
-go run . example -t 127.0.0.1:1234 -u tests/usernames.txt -p tests/passwords.txt -D
-docker rm -f example-server
+#!/usr/bin/env bash
+# Example service: admin / 12345678.
+
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+start_container srv 1234 -e ADMIN_PASSWORD=12345678 some/image
+wait_banner srv '^220 ' # or: wait_exec srv its-client ping / wait_log srv 'listening on'
+addr="$(container_addr srv)"
+
+run_bruter example -t "$addr" -u "$USERNAMES" -p "$PASSWORDS"
+expect_only "[example] $addr [admin] [12345678]"
 ```
 
-These are not run by CI (they need live services) but they are how a reviewer
-verifies the module actually works. Say in the pull request which script you
-ran and what it found.
+`expect_only` holds when the run reported exactly the given lines, so a module
+that also "finds" accounts the server does not have fails the script. The
+comment at the top of `tests/lib.sh` lists the other helpers.
+
+These are not run by CI (they need Docker) but they are how a reviewer
+verifies the module actually works, and they find what tests against a
+scripted server cannot: a module can pass every unit test and still never log
+on to the real thing. Say in the pull request which script you ran.
+
+```shell
+tests/example.sh                      # tests the working tree, with `go run .`
+BRUTER_BIN=./bruter tests/example.sh  # tests a binary you built
+```
 
 ### 6. Add it to the README
 

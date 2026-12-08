@@ -16,8 +16,6 @@ import (
 // credential.Username = SSH username
 // credential.Password = path to a PEM private key file, OR raw PEM content starting with "-----"
 func SSHKeyHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
-	addr := target.Addr()
-
 	// Load private key — either raw PEM or a file path.
 	// Key loading/parsing errors are credential failures (not network errors),
 	// so return (false, nil) to avoid marking the target as unreachable.
@@ -39,40 +37,14 @@ func SSHKeyHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout 
 		}
 	}
 
-	supported := ssh.SupportedAlgorithms()
-	insecure := ssh.InsecureAlgorithms()
+	return sshLogon(ctx, dialer, timeout, target, credential.Username, ssh.PublicKeys(signer), sshKeyRefused)
+}
 
-	config := &ssh.ClientConfig{
-		User: credential.Username,
-		Auth: []ssh.AuthMethod{
-			ssh.PublicKeys(signer),
-		},
-		Timeout:         timeout,
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
-		Config: ssh.Config{
-			KeyExchanges: append(supported.KeyExchanges, insecure.KeyExchanges...),
-			Ciphers:      append(supported.Ciphers, insecure.Ciphers...),
-			MACs:         append(supported.MACs, insecure.MACs...),
-		},
-		HostKeyAlgorithms: append(supported.HostKeys, insecure.HostKeys...),
-	}
-
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return false, err
-	}
-
-	sshConn, _, _, err := ssh.NewClientConn(conn, addr, config)
-	if err == nil {
-		_ = sshConn.Close()
-		_ = conn.Close()
-		return true, nil
-	}
-	_ = conn.Close()
-
+// sshKeyRefused reports whether a failed handshake is the server turning the
+// key down: the client library's "no supported methods remain", or a server's
+// own "permission denied". Any other failed handshake is an error to this
+// module, which is where it parts from the password module.
+func sshKeyRefused(err error) bool {
 	msg := strings.ToLower(err.Error())
-	if strings.Contains(msg, "permission denied") || strings.Contains(msg, "no supported") {
-		return false, nil
-	}
-	return false, err
+	return strings.Contains(msg, "permission denied") || strings.Contains(msg, "no supported")
 }

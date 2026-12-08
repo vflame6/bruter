@@ -58,10 +58,56 @@ func startServer(t *testing.T, handle func(conn net.Conn)) *Target {
 	return &Target{IP: addr.IP, Port: addr.Port, OriginalTarget: addr.String()}
 }
 
+// closedPort is a loopback port that nothing listens on.
+func closedPort(t *testing.T) *Target {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().(*net.TCPAddr)
+	_ = listener.Close()
+	return &Target{IP: addr.IP, Port: addr.Port, OriginalTarget: addr.String()}
+}
+
 // attempt runs a handler once against a target with a short timeout.
 func attempt(t *testing.T, handler ModuleHandler, target *Target, username, password string) (bool, error) {
 	t.Helper()
 	return handler(context.Background(), testDialer(t), 2*time.Second, target, &Credential{Username: username, Password: password})
+}
+
+// withinTimeout runs a handler against a server that never answers and fails
+// the test unless the handler's own timeout ends the attempt with an error.
+// The test itself waits three seconds at most, so a handler without a timeout
+// shows up as a failure and not as a test run that hangs.
+func withinTimeout(t *testing.T, handler ModuleHandler, credential *Credential) {
+	t.Helper()
+
+	release := make(chan struct{})
+	target := startServer(t, func(net.Conn) { <-release })
+	// After the server, so that it runs first: the server's cleanup waits for
+	// its handlers.
+	t.Cleanup(func() { close(release) })
+
+	const timeout = 100 * time.Millisecond
+	type outcome struct {
+		ok  bool
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		ok, err := handler(context.Background(), testDialer(t), timeout, target, credential)
+		done <- outcome{ok, err}
+	}()
+
+	select {
+	case got := <-done:
+		if got.ok || got.err == nil {
+			t.Errorf("handler returned (%v, %v) for a server that never answered, want an error", got.ok, got.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("handler is still waiting, long after its timeout of %s", timeout)
+	}
 }
 
 // capture is what a scripted server read from the handler.
@@ -532,4 +578,67 @@ func TestCobaltStrikeHandlerSendsTheTeamPassword(t *testing.T) {
 			}
 		})
 	}
+}
+
+// ts3Server scripts a TeamSpeak 3 ServerQuery interface: the two greeting
+// lines, then one reply to the login command, which it records.
+func ts3Server(t *testing.T, got *capture, greeting, reply string) *Target {
+	return startServer(t, func(conn net.Conn) {
+		_, _ = conn.Write([]byte(greeting))
+		line := make([]byte, 256)
+		n, _ := conn.Read(line)
+		got.set(line[:n])
+		_, _ = conn.Write([]byte(reply))
+	})
+}
+
+// TestTeamSpeakHandlerReadsTheErrorIDOfTheLogin: every ServerQuery command is
+// answered with an error line, and its id says what happened. Only one id is a
+// verdict on the password; a server that has banned the client answers every
+// login alike, the right one included.
+func TestTeamSpeakHandlerReadsTheErrorIDOfTheLogin(t *testing.T) {
+	const greeting = "TS3\n\rWelcome to the TeamSpeak 3 ServerQuery interface, type \"help\" for a list of commands.\n\r"
+
+	cases := []struct {
+		name     string
+		greeting string
+		reply    string
+		want     bool
+		wantErr  string // a fragment of the error; "" for none
+	}{
+		{"accepted", greeting, "error id=0 msg=ok\n\r", true, ""},
+		{"wrong password", greeting, `error id=520 msg=invalid\sloginname\sor\spassword` + "\n\r", false, ""},
+		{"banned after too many wrong passwords", greeting,
+			`error id=3329 msg=connection\sfailed,\syou\sare\sbanned extra_msg=you\smay\sretry\sin\s590\sseconds` + "\n\r",
+			false, "you are banned"},
+		{"flooding", greeting, `error id=524 msg=client\sis\sflooding extra_msg=please\swait\s3\sseconds` + "\n\r", false, "client is flooding"},
+		{"banned before the login", "TS3\n\r" + `error id=3329 msg=connection\sfailed,\syou\sare\sbanned` + "\n\r", "", false, "you are banned"},
+		{"another service", "220 mail.example.org ESMTP Postfix\r\n", "", false, "not a TS3 server"},
+		{"hung up on after the login", greeting, "", false, "unexpected TS3 response"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got capture
+			target := ts3Server(t, &got, tc.greeting, tc.reply)
+
+			ok, err := attempt(t, TeamSpeakHandler, target, "serveradmin", "secret")
+			if ok != tc.want {
+				t.Errorf("handler returned %v, want %v (error: %v)", ok, tc.want, err)
+			}
+			switch {
+			case tc.wantErr == "" && err != nil:
+				t.Errorf("unexpected error: %v", err)
+			case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
+				t.Errorf("error = %v, want one containing %q", err, tc.wantErr)
+			}
+			if tc.reply != "" && string(got.get()) != "login serveradmin secret\n" {
+				t.Errorf("the server was sent %q, want the login command", got.get())
+			}
+		})
+	}
+}
+
+func TestTeamSpeakHandlerGivesUpOnASilentServer(t *testing.T) {
+	withinTimeout(t, TeamSpeakHandler, &Credential{Username: "serveradmin", Password: "secret"})
 }

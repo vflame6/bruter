@@ -3,44 +3,44 @@ package modules
 import (
 	"context"
 	"database/sql"
-	"fmt"
+	"math"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
-	_ "github.com/microsoft/go-mssqldb" // register mssql driver
+	mssql "github.com/microsoft/go-mssqldb"
 	"github.com/vflame6/bruter/utils"
 )
 
 // MSSQLHandler is an implementation of ModuleHandler for Microsoft SQL Server.
 func MSSQLHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
-	secs := int(timeout.Seconds())
-	connStr := fmt.Sprintf("sqlserver://%s:%s@%s?dial+timeout=%d&connection+timeout=%d",
-		url.QueryEscape(credential.Username),
-		url.QueryEscape(credential.Password),
-		target.Addr(),
-		secs, secs,
-	)
+	// The driver counts its timeouts in whole seconds, and takes zero for none.
+	seconds := strconv.Itoa(max(1, int(math.Ceil(timeout.Seconds()))))
+	options := url.Values{"dial timeout": {seconds}, "connection timeout": {seconds}}
 	if !target.Encryption {
-		connStr += "&encrypt=disable"
+		options.Set("encrypt", "disable")
+	}
+	connection := url.URL{
+		Scheme:   "sqlserver",
+		User:     url.UserPassword(credential.Username, credential.Password),
+		Host:     target.Addr(),
+		RawQuery: options.Encode(),
 	}
 
-	db, err := sql.Open("mssql", connStr)
+	connector, err := mssql.NewConnector(connection.String())
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = db.Close() }()
+	connector.Dialer = dialer
 
-	pingCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	return pingSQL(ctx, sql.OpenDB(connector), timeout, mssqlRefused)
+}
 
-	if err = db.PingContext(pingCtx); err == nil {
-		return true, nil
-	}
-
+// mssqlRefused reports whether a failed ping is SQL Server turning the
+// credential down, which it does with error 18456, "Login failed for user".
+// It reads the error whether or not the ping's time was up when it came back.
+func mssqlRefused(err error, _ bool) bool {
 	msg := strings.ToLower(err.Error())
-	if strings.Contains(msg, "login failed") || strings.Contains(msg, "18456") {
-		return false, nil
-	}
-	return false, err
+	return strings.Contains(msg, "login failed") || strings.Contains(msg, "18456")
 }

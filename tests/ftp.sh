@@ -1,10 +1,15 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# FTP on vsftpd, twice: one server with the account anonymous / anonymous and
+# one with admin / 12345678.
 
-docker run -d -p 127.0.0.1:9001:21 -e FTP_USER=anonymous -e FTP_PASS=anonymous --name anonymous-ftp-server fauria/vsftpd
-docker run -d -p 127.0.0.1:10001:21 -e FTP_USER=ftpuser -e FTP_PASS=12345678 --name password-ftp-server fauria/vsftpd
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-sleep 5
-go run . ftp -u tests/usernames.txt -p tests/passwords.txt -t tmp/targets-ftp.txt -D
+# The image is built for amd64 only.
+start_container anon 21 --platform linux/amd64 -e FTP_USER=anonymous -e FTP_PASS=anonymous fauria/vsftpd
+start_container auth 21 --platform linux/amd64 -e FTP_USER=admin -e FTP_PASS=12345678 fauria/vsftpd
+wait_banner anon '^220 '
+wait_banner auth '^220 '
+anon="$(container_addr anon)" auth="$(container_addr auth)"
 
-docker rm -f anonymous-ftp-server
-docker rm -f password-ftp-server
+run_bruter ftp -t "$anon,$auth" -u "$USERNAMES" -p "$PASSWORDS"
+expect_only "[ftp] $anon [anonymous] [anonymous]" "[ftp] $auth [admin] [12345678]"

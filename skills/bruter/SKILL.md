@@ -120,8 +120,8 @@ bruter kerberos -t dc01.corp.local --domain corp.local -u users.txt -p pw.txt --
 `-p` is optional for `kerberos-enum` and `smtp-enum`: they ignore the password.
 So do `rsh` and `rlogin`, which test whether the target trusts this host for a
 user; both must run as root, because their servers only answer a client on a
-source port below 1024. The reverse holds for `snmp`, `vnc`, `radmin`, `s7` and
-`cobaltstrike`, whose protocols have no user names: give them `-p` alone.
+source port below 1024. The reverse holds for `snmp`, `vnc`, `radmin`, `s7`,
+`irc` and `cobaltstrike`, whose secrets belong to no user: give them `-p` alone.
 
 Run `kerberos-enum` first: it is free in lockout terms, it tells you which
 names are real before you spend attempts on them, and it flags accounts with

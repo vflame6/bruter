@@ -1,10 +1,13 @@
-#!/bin/bash
-# POP3 test using GreenMail (port 3110)
-docker run -d --name greenmail-pop3 -p 127.0.0.1:3110:3110 \
-  -e GREENMAIL_OPTS='-Dgreenmail.setup.test.all -Dgreenmail.users=testuser:12345678' \
-  greenmail/standalone:2.1.2
+#!/usr/bin/env bash
+# POP3 on GreenMail: admin / 12345678.
 
-sleep 5
-go run . pop3 -u tests/usernames.txt -p tests/passwords.txt -t 127.0.0.1:3110 -D
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-docker rm -f greenmail-pop3
+# GreenMail listens on the loopback interface only unless told otherwise.
+options='-Dgreenmail.setup.test.pop3 -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.users=admin:12345678'
+start_container mail 3110 -e GREENMAIL_OPTS="$options" greenmail/standalone:2.1.2
+wait_banner mail '^\+OK'
+addr="$(container_addr mail)"
+
+run_bruter pop3 -t "$addr" -u "$USERNAMES" -p "$PASSWORDS"
+expect_only "[pop3] $addr [admin] [12345678]"

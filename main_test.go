@@ -76,7 +76,7 @@ func TestMissingCredentialsAsksOnlyForWhatTheModuleReads(t *testing.T) {
 // Every module flagged as having no user names really is one of the protocols
 // that authenticate with a shared secret alone.
 func TestPasswordOnlyModulesAreTheOnesWithoutUserNames(t *testing.T) {
-	want := map[string]bool{"cobaltstrike": true, "radmin": true, "s7": true, "snmp": true, "vnc": true}
+	want := map[string]bool{"cobaltstrike": true, "irc": true, "radmin": true, "s7": true, "snmp": true, "vnc": true}
 
 	for name, module := range modules.Modules {
 		if module.PasswordOnly != want[name] {

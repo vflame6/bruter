@@ -1,28 +1,20 @@
 #!/usr/bin/env bash
+# The sshhole flaw of OpenSSH 8.8 on musl: an account whose shadow field is "*"
+# is let in with any password of 257 to 1024 bytes. The --vulns check tries it
+# on root and alpine. Here root is locked outright ("!") and alpine is the
+# account with "*", so the check should report alpine alone, with the 300-byte
+# password it used.
 
-set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-container_name="bruter-sshhole-test-$$"
-container_image="bruter-sshhole-test:$$"
-work_dir="$(mktemp -d)"
-scan_file="$work_dir/scan.gnmap"
-
-cleanup() {
-	docker rm -f "$container_name" >/dev/null 2>&1 || true
-	docker image rm -f "$container_image" >/dev/null 2>&1 || true
-	rm -rf "$work_dir"
-}
-trap cleanup EXIT
-
-docker build -q -t "$container_image" -f - "$work_dir" <<'DOCKERFILE'
+build_image bruter-test-sshhole <<'DOCKERFILE'
 FROM alpine@sha256:19b4bcc4f60e99dd5ebdca0cbce22c503bbcff197549d7e19dab4f22254dc864
 RUN apk add --no-cache openssh-server=8.8_p1-r1 \
 	&& ssh-keygen -A \
 	&& adduser -D alice \
 	&& echo 'alice:correcthorse' | chpasswd \
-	&& adduser -D locked \
-	&& sed -i 's/^locked:[^:]*/locked:*/' /etc/shadow \
+	&& adduser -D alpine \
+	&& sed -i 's/^alpine:[^:]*/alpine:*/' /etc/shadow \
 	&& printf '%s\n' \
 		'Port 22' \
 		'ListenAddress 0.0.0.0' \
@@ -30,34 +22,14 @@ RUN apk add --no-cache openssh-server=8.8_p1-r1 \
 		'PermitRootLogin yes' \
 		'PasswordAuthentication yes' \
 		'PermitEmptyPasswords no' \
-		'AllowUsers root alice locked' \
+		'AllowUsers root alice alpine' \
 		> /etc/ssh/sshd_config
 ENTRYPOINT ["/usr/sbin/sshd", "-D", "-e"]
 DOCKERFILE
 
-docker run -d --name "$container_name" -p 127.0.0.1::22 "$container_image" >/dev/null
+start_container sshd 22 bruter-test-sshhole
+wait_banner sshd '^SSH-2\.0-'
+addr="$(container_addr sshd)"
 
-port="$(docker port "$container_name" 22/tcp | awk -F: 'NR == 1 { print $NF }')"
-if [[ -z "$port" ]]; then
-	echo "could not determine the container SSH port" >&2
-	exit 1
-fi
-
-ready=false
-for _ in {1..30}; do
-	if docker logs "$container_name" 2>&1 | grep -q 'Server listening'; then
-		ready=true
-		break
-	fi
-	sleep 1
-done
-if [[ "$ready" != true ]]; then
-	echo "vulnerable SSH container did not become ready" >&2
-	docker logs "$container_name" >&2 || true
-	exit 1
-fi
-
-printf '# Nmap test scan\nHost: 127.0.0.1 () Ports: %s/open/tcp//ssh///\n' "$port" > "$scan_file"
-
-cd "$root_dir"
-go run . ssh --vulns -t "127.0.0.1:$port" -f -c 1
+run_bruter ssh --vulns -t "$addr"
+expect_only "[ssh-hole] $addr [alpine] [$(printf 'A%.0s' {1..300})]"

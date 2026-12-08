@@ -1,10 +1,12 @@
-#!/bin/bash
-# MySQL test
-docker run -d --name mysql-bruter -p 127.0.0.1:3306:3306 \
-  -e MYSQL_ROOT_PASSWORD=12345678 \
-  mysql:8
+#!/usr/bin/env bash
+# MySQL 8: root / 12345678.
 
-sleep 15  # MySQL takes longer to initialize
-go run . mysql -u tests/usernames.txt -p tests/passwords.txt -t 127.0.0.1 -D
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-docker rm -f mysql-bruter
+start_container db 3306 -e MYSQL_ROOT_PASSWORD=12345678 mysql:8
+# Over TCP: while the image sets the database up, its server has a socket only.
+wait_exec db mysqladmin ping -h 127.0.0.1 --silent
+addr="$(container_addr db)"
+
+run_bruter mysql -t "$addr" -u "$USERNAMES" -p "$PASSWORDS"
+expect_only "[mysql] $addr [root] [12345678]"

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"time"
 
 	"github.com/vflame6/bruter/utils"
@@ -21,25 +22,13 @@ func SOCKS5Handler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout 
 		return false, nil
 	}
 
-	addr := target.Addr()
-
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	// Step 1 — Method selection: propose Username/Password (0x02).
+	conn, resp, err := socks5Offer(ctx, dialer, timeout, target, 0x02)
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = conn.Close() }()
 
-	_ = conn.SetDeadline(time.Now().Add(timeout))
-
-	// Step 1 — Method selection: propose Username/Password (0x02).
-	if _, err = conn.Write([]byte{0x05, 0x01, 0x02}); err != nil {
-		return false, err
-	}
-
-	resp := make([]byte, 2)
-	if _, err = io.ReadFull(conn, resp); err != nil {
-		return false, err
-	}
 	switch resp[1] {
 	case 0xFF:
 		return false, nil // no acceptable method
@@ -74,25 +63,12 @@ func SOCKS5Handler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout 
 
 // SOCKS5NoAuthHandler checks if a SOCKS5 proxy allows connections without authentication.
 func SOCKS5NoAuthHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
-	addr := target.Addr()
-
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	// Propose "no authentication" method (0x00)
+	conn, resp, err := socks5Offer(ctx, dialer, timeout, target, 0x00)
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = conn.Close() }()
-
-	_ = conn.SetDeadline(time.Now().Add(timeout))
-
-	// Propose "no authentication" method (0x00)
-	if _, err = conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
-		return false, err
-	}
-
-	resp := make([]byte, 2)
-	if _, err = io.ReadFull(conn, resp); err != nil {
-		return false, err
-	}
 
 	// Server accepted no-authentication method
 	if resp[0] == 0x05 && resp[1] == 0x00 {
@@ -100,4 +76,27 @@ func SOCKS5NoAuthHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, ti
 	}
 
 	return false, nil
+}
+
+// socks5Offer connects to a SOCKS5 server and proposes one authentication
+// method to it (RFC 1928, section 3). It returns the connection, which the
+// caller closes, and the server's answer: its protocol version and the method
+// it selected. The deadline set here, timeout from now, also bounds whatever
+// the caller goes on to exchange.
+func socks5Offer(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, method byte) (conn net.Conn, resp [2]byte, err error) {
+	conn, err = dialer.DialContext(ctx, "tcp", target.Addr())
+	if err != nil {
+		return nil, resp, err
+	}
+
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+
+	if _, err = conn.Write([]byte{0x05, 0x01, method}); err == nil {
+		_, err = io.ReadFull(conn, resp[:])
+	}
+	if err != nil {
+		_ = conn.Close()
+		return nil, resp, err
+	}
+	return conn, resp, nil
 }

@@ -1,10 +1,13 @@
-#!/bin/bash
-# IMAP test using GreenMail (port 3143)
-docker run -d --name greenmail-imap -p 127.0.0.1:3143:3143 \
-  -e GREENMAIL_OPTS='-Dgreenmail.setup.test.all -Dgreenmail.users=testuser:12345678' \
-  greenmail/standalone:2.1.2
+#!/usr/bin/env bash
+# IMAP on GreenMail: admin / 12345678.
 
-sleep 5
-go run . imap -u tests/usernames.txt -p tests/passwords.txt -t 127.0.0.1:3143 -D
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-docker rm -f greenmail-imap
+# GreenMail listens on the loopback interface only unless told otherwise.
+options='-Dgreenmail.setup.test.imap -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.users=admin:12345678'
+start_container mail 3143 -e GREENMAIL_OPTS="$options" greenmail/standalone:2.1.2
+wait_banner mail '^\* OK'
+addr="$(container_addr mail)"
+
+run_bruter imap -t "$addr" -u "$USERNAMES" -p "$PASSWORDS"
+expect_only "[imap] $addr [admin] [12345678]"

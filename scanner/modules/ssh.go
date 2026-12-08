@@ -2,7 +2,7 @@ package modules
 
 import (
 	"context"
-	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -11,23 +11,40 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-var (
-	ErrSSHMethodNotAllowed = errors.New("ssh auth method not supported")
-)
-
 // SSHHandler is an implementation of ModuleHandler for SSH service
 func SSHHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
 	return sshAuthHandler(ctx, dialer, timeout, target, credential, ssh.Password(credential.Password))
 }
 
+// sshAuthHandler attempts a logon with a password method. A handshake that
+// fails counts as the server refusing the password only where the password
+// was put to it. A server that takes no passwords is an error, and the
+// operator is told; so is a handshake that broke off earlier, as it does when
+// the port is not SSH or the server drops a client it is holding off for
+// earlier failures.
 func sshAuthHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential, auth ssh.AuthMethod) (bool, error) {
+	return sshLogon(ctx, dialer, timeout, target, credential.Username, auth, func(err error) bool {
+		refused, unavailable := sshPasswordFailure(err)
+		if unavailable {
+			logger.Infof("SSH server %s:%d does not support password authentication", target.IP, target.Port)
+		}
+		return refused
+	})
+}
+
+// sshLogon connects to the target and runs the SSH handshake, which ends with
+// the server's answer to the one authentication method offered. A connection
+// that cannot be made is an error. A handshake that fails is put to refused,
+// the calling module's test for the server having turned the credential down;
+// any other failed handshake is returned as the error it is.
+func sshLogon(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, username string, auth ssh.AuthMethod, refused func(error) bool) (bool, error) {
 	addr := target.Addr()
 
 	supported := ssh.SupportedAlgorithms()
 	insecure := ssh.InsecureAlgorithms()
 
 	config := &ssh.ClientConfig{
-		User:            credential.Username,
+		User:            username,
 		Auth:            []ssh.AuthMethod{auth},
 		Timeout:         timeout,
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
@@ -45,17 +62,17 @@ func sshAuthHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout
 		// failed to connect
 		return false, err
 	}
+	// The handshake runs on a connection that is already open, where the
+	// library's own timeout does not apply.
+	_ = conn.SetDeadline(time.Now().Add(timeout))
 
 	sshConn, _, _, err := ssh.NewClientConn(conn, addr, config)
 	if err != nil {
 		_ = conn.Close()
-		// check for unsupported authentication method
-		if errors.Is(classifySSHError(err), ErrSSHMethodNotAllowed) {
-			logger.Infof("SSH server %s:%d does not support password authentication", target.IP, target.Port)
-			return false, err
+		if refused(err) {
+			return false, nil
 		}
-		// failed to authenticate
-		return false, nil
+		return false, err
 	}
 
 	// authentication succeeded
@@ -64,28 +81,35 @@ func sshAuthHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout
 	return true, nil
 }
 
-func classifySSHError(err error) error {
-	if err == nil {
-		return nil
+// sshPasswordFailure reads a handshake that failed, for a module that offers
+// a password. refused: the server was offered the password and turned it
+// down. unavailable: the server never let the client offer one, because it
+// takes no passwords. Neither: the handshake failed before any of that.
+func sshPasswordFailure(err error) (refused, unavailable bool) {
+	msg := strings.ToLower(err.Error())
+
+	// The client library's account of a logon that failed lists the methods
+	// it got to try: "unable to authenticate, attempted methods [none
+	// password], no supported methods remain".
+	if _, attempted, found := strings.Cut(msg, "unable to authenticate, attempted methods ["); found {
+		methods, _, _ := strings.Cut(attempted, "]")
+		if slices.Contains(strings.Fields(methods), "password") {
+			return true, false
+		}
+		return false, true
 	}
 
-	errStr := strings.ToLower(err.Error())
-
-	// Server explicitly tells us which methods it supports (and password isn't one)
-	// Common patterns from various SSH servers:
+	// A server that disconnects instead says so in words of its own:
 	// - "No supported authentication methods available (server sent: publickey)"
 	// - "Permission denied (publickey)"
 	// - "Permission denied (publickey,keyboard-interactive)"
-	// - "Permission denied (publickey,gssapi-keyex,gssapi-with-mic)"
-	if utils.ContainsAny(errStr,
+	if utils.ContainsAny(msg,
 		"server sent: publickey",
 		"no supported authentication methods available",
 		"permission denied (publickey)",
 		"permission denied (publickey,",
 		"disconnected: no supported authentication") {
-		return ErrSSHMethodNotAllowed
+		return false, true
 	}
-
-	// default
-	return err
+	return false, false
 }

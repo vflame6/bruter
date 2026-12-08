@@ -24,13 +24,11 @@ func ClickHouseHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, time
 			Password: credential.Password,
 		},
 		DialTimeout: timeout,
+		// The library leaves TLS to whoever supplies the dial function, and
+		// ignores its own TLS option then.
 		DialContext: func(ctx context.Context, addr string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "tcp", addr)
+			return dialer.DialAutoContext(ctx, "tcp", addr, target.Encryption)
 		},
-	}
-
-	if target.Encryption {
-		opts.TLS = utils.GetTLSConfig()
 	}
 
 	conn, err := clickhouse.Open(opts)

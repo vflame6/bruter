@@ -1,8 +1,12 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# PostgreSQL with password authentication: postgres / 12345678.
 
-docker run --name postgres-password -e POSTGRES_PASSWORD=12345678 -p 5432:5432 -d postgres
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-sleep 5
-go run . postgres -u postgres -p tests/passwords.txt -t 127.0.0.1 -D
+start_container db 5432 -e POSTGRES_PASSWORD=12345678 postgres
+# Over TCP: while the image sets the database up, its server has a socket only.
+wait_exec db pg_isready -h 127.0.0.1
+addr="$(container_addr db)"
 
-docker rm -f postgres-password
+run_bruter postgres -t "$addr" -u postgres -p "$PASSWORDS"
+expect_only "[postgres] $addr [postgres] [12345678]"

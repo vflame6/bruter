@@ -725,6 +725,38 @@ func TestAMQPHandlerGivesUpOnASilentServer(t *testing.T) {
 	}
 }
 
+// --- ClickHouse ---
+
+// TestClickHouseHandlerUsesTLSWhenTheTargetIsEncrypted looks at the first bytes
+// the handler sends: a TLS handshake record when the target is marked
+// encrypted, the native protocol's hello when it is not. The client library
+// leaves TLS to whoever supplies the dial function.
+func TestClickHouseHandlerUsesTLSWhenTheTargetIsEncrypted(t *testing.T) {
+	for _, useTLS := range []bool{true, false} {
+		t.Run(fmt.Sprintf("tls=%v", useTLS), func(t *testing.T) {
+			first := make(chan []byte, 8)
+			target := startServer(t, func(conn net.Conn) {
+				opening := make([]byte, 3)
+				n, _ := io.ReadFull(conn, opening)
+				first <- opening[:n]
+			})
+			target.Encryption = useTLS
+
+			_, _ = ClickHouseHandler(context.Background(), testDialer(t), 500*time.Millisecond, target, &Credential{Username: "default", Password: "x"})
+
+			select {
+			case got := <-first:
+				isTLS := len(got) == 3 && got[0] == 0x16 && got[1] == 0x03
+				if isTLS != useTLS {
+					t.Errorf("connection opened with % x (%q); TLS handshake: %v, want %v", got, got, isTLS, useTLS)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("the handler never connected")
+			}
+		})
+	}
+}
+
 // --- etcd ---
 
 // TestEtcdHandlersUseTLSWhenTheTargetIsEncrypted looks at the first bytes each

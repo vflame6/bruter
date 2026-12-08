@@ -1,10 +1,11 @@
-#!/bin/bash
-# SOCKS5 test with username/password auth
-docker run -d --name socks5-bruter -p 127.0.0.1:1080:1080 \
-  -e PROXY_USER=admin -e PROXY_PASSWORD=12345678 \
-  serjs/go-socks5-proxy
+#!/usr/bin/env bash
+# SOCKS5 proxy with username/password authentication: admin / 12345678.
 
-sleep 3
-go run . socks5 -u tests/usernames.txt -p tests/passwords.txt -t 127.0.0.1 -D
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-docker rm -f socks5-bruter
+start_container proxy 1080 -e PROXY_USER=admin -e PROXY_PASSWORD=12345678 serjs/go-socks5-proxy
+wait_log proxy 'Start listening proxy service'
+addr="$(container_addr proxy)"
+
+run_bruter socks5 -t "$addr" -u "$USERNAMES" -p "$PASSWORDS"
+expect_only "[socks5] $addr [admin] [12345678]"

@@ -1,9 +1,15 @@
-#!/bin/bash
-# Asterisk Manager Interface test
-docker run -d --name asterisk-bruter -p 127.0.0.1:5038:5038 \
-  andrius/asterisk:latest
+#!/usr/bin/env bash
+# Asterisk Manager Interface: admin / 12345678.
 
-sleep 5
-go run . asterisk -u tests/usernames.txt -p tests/passwords.txt -t 127.0.0.1 -D
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-docker rm -f asterisk-bruter
+# The interface is switched off in the image's own manager.conf.
+start_container pbx 5038 andrius/asterisk:latest sh -c '
+	printf "%s\n" "[general]" "enabled = yes" "bindaddr = 0.0.0.0" \
+		"[admin]" "secret = 12345678" >/etc/asterisk/manager.conf
+	exec asterisk -f -U asterisk'
+wait_banner pbx '^Asterisk Call Manager'
+addr="$(container_addr pbx)"
+
+run_bruter asterisk -t "$addr" -u "$USERNAMES" -p "$PASSWORDS"
+expect_only "[asterisk] $addr [admin] [12345678]"

@@ -3,7 +3,8 @@ package modules
 import (
 	"context"
 	"database/sql"
-	"fmt"
+	"errors"
+	"net/url"
 	"strings"
 	"time"
 
@@ -13,44 +14,41 @@ import (
 
 // FirebirdHandler is an implementation of ModuleHandler for Firebird SQL database.
 // Uses firebirdsql pure-Go driver (port 3050). No external Firebird client required.
-// Note: the firebirdsql driver does not support custom dialers; proxy/interface binding is not available.
+//
+// The driver opens its connections itself and takes no dialer, so the module
+// declines to run with --proxy or --iface: it could only go around them.
 func FirebirdHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
-	// DSN format: user:password@host:port/database
-	// Default database path for Firebird.
-	dbPath := "employee"
+	if !dialer.Direct() {
+		return false, errors.New("firebird: the database driver connects on its own, so the module cannot be used with --proxy or --iface")
+	}
 
-	dsn := fmt.Sprintf("%s:%s@%s:%d/%s",
-		credential.Username,
-		credential.Password,
-		target.IP.String(),
-		target.Port,
-		dbPath,
-	)
+	// The driver reads this as a URL: user:password@host:port/database, with
+	// "employee" the example database every server is installed with.
+	dsn := url.URL{
+		User: url.UserPassword(credential.Username, credential.Password),
+		Host: target.Addr(),
+		Path: "/employee",
+	}
 
-	db, err := sql.Open("firebirdsql", dsn)
+	db, err := sql.Open("firebirdsql", strings.TrimPrefix(dsn.String(), "//"))
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = db.Close() }()
-
 	db.SetMaxOpenConns(1)
 	db.SetConnMaxLifetime(timeout)
 
-	authCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	return pingSQL(ctx, db, timeout, firebirdRefused)
+}
 
-	err = db.PingContext(authCtx)
-	if err != nil {
-		if authCtx.Err() != nil {
-			return false, err
-		}
-		msg := strings.ToLower(err.Error())
-		if strings.Contains(msg, "password") || strings.Contains(msg, "user name") ||
-			strings.Contains(msg, "not defined") || strings.Contains(msg, "login") {
-			return false, nil
-		}
-		return false, err
+// firebirdRefused reports whether a failed ping is Firebird turning the
+// credential down, which it words as a user name and password that "are not
+// defined". An error that came back once the ping's time was up is not read:
+// it may be about that alone.
+func firebirdRefused(err error, expired bool) bool {
+	if expired {
+		return false
 	}
-
-	return true, nil
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "password") || strings.Contains(msg, "user name") ||
+		strings.Contains(msg, "not defined") || strings.Contains(msg, "login")
 }

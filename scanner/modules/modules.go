@@ -146,7 +146,8 @@ var Modules = map[string]Module{
 	},
 	"irc": {
 		Help:        "IRC server password module (port 6667)",
-		DefaultPort: 6667, Handler: IRCHandler, DefaultUsername: "bruter", DefaultPassword: "password",
+		DefaultPort: 6667, Handler: IRCHandler, DefaultUsername: "", DefaultPassword: "password",
+		PasswordOnly: true,
 		VulnChecks: []VulnCheck{
 			{Name: "no-password", Handler: IRCNoPasswordHandler, Creds: []Credential{{}}},
 		},
@@ -323,8 +324,7 @@ var Modules = map[string]Module{
 		Help:        "SMB module (port 445)",
 		DefaultPort: 445, Handler: SMBHandler, DefaultUsername: "Administrator", DefaultPassword: "",
 		VulnChecks: []VulnCheck{
-			{Name: "null-session", Handler: SMBHandler, Creds: []Credential{
-				{Username: "", Password: ""},
+			{Name: "null-session", Handler: SMBNullSessionHandler, Creds: []Credential{
 				{Username: "Guest", Password: ""},
 			}},
 		},

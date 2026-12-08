@@ -1,10 +1,20 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# MongoDB, twice: one server without access control and one with a root user,
+# admin / password.
 
-docker run -d --name mongo-default -p 127.0.0.1:27017:27017 mongo
-docker run -d --name mongo-password -p 127.0.0.1:10000:27017 -e MONGO_INITDB_ROOT_USERNAME=admin -e MONGO_INITDB_ROOT_PASSWORD=password mongo
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-sleep 5
-go run . mongo -u tests/usernames.txt -p tests/passwords.txt -t tmp/targets.txt -D
+# While the image creates the user its server listens on the loopback
+# interface only, so the probe goes to the container's own address.
+ready() {
+	container_exec "$1" sh -c 'mongosh --quiet --host "$(hostname -i)" --eval "db.runCommand({ ping: 1 })"'
+}
 
-docker rm -f mongo-default
-docker rm -f mongo-password
+start_container open 27017 mongo
+start_container auth 27017 -e MONGO_INITDB_ROOT_USERNAME=admin -e MONGO_INITDB_ROOT_PASSWORD=password mongo
+wait_for open ready open
+wait_for auth ready auth
+open="$(container_addr open)" auth="$(container_addr auth)"
+
+run_bruter mongo -t "$open,$auth" -u "$USERNAMES" -p "$PASSWORDS"
+expect_only "[mongo] $open [] []" "[mongo] $auth [admin] [password]"

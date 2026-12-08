@@ -75,9 +75,6 @@ func TestNewProxyAwareDialer_NoProxy(t *testing.T) {
 	if d.HTTPClient == nil {
 		t.Error("expected non-nil HTTPClient")
 	}
-	if d.Timeout() != 5*time.Second {
-		t.Errorf("Timeout() = %v, want 5s", d.Timeout())
-	}
 }
 
 func TestNewProxyAwareDialer_InvalidProxyAuth(t *testing.T) {
@@ -230,5 +227,51 @@ func TestDialReservedContextOutlastsALongWordlist(t *testing.T) {
 		if elapsed := time.Since(start); elapsed > 10*time.Second {
 			t.Fatalf("%d connections took %s; a port is being waited for", i+1, elapsed.Round(time.Millisecond))
 		}
+	}
+}
+
+// TestDialTLSContextKeepsTheDialersTimeoutUnderALongerDeadline: a run can
+// carry a deadline of its own, minutes or an hour away. A host that accepts
+// the connection and never answers the TLS handshake must still be given up
+// on after the dialer's timeout, not at the end of the run.
+func TestDialTLSContextKeepsTheDialersTimeoutUnderALongerDeadline(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { _ = conn.Close() }) // accepted, and then silence
+		}
+	}()
+
+	d, err := NewProxyAwareDialer("", "", 100*time.Millisecond, "TestUA", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		conn, err := d.DialTLSContext(ctx, "tcp", listener.Addr().String(), nil)
+		if err == nil {
+			_ = conn.Close()
+		}
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("the handshake with a silent server succeeded")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the handshake is still waiting, long after the dialer's timeout of 100ms")
 	}
 }
