@@ -334,6 +334,62 @@ func TestRunModuleReportsWhatItFound(t *testing.T) {
 	}
 }
 
+// TestActiveToolsPassTheDatabaseOn: the Oracle module cannot log on without
+// the name of a database, so both tools that run a module have to take one
+// and hand it over.
+func TestActiveToolsPassTheDatabaseOn(t *testing.T) {
+	var (
+		mu   sync.Mutex
+		seen []string
+	)
+	name := fakeModuleTag + "database"
+	modules.Modules[name] = modules.Module{
+		DefaultPort:          9,
+		SkipDefaultCredProbe: true,
+		Handler: func(_ context.Context, _ *utils.ProxyAwareDialer, _ time.Duration, target *modules.Target, _ *modules.Credential) (bool, error) {
+			database, _ := target.GetExtra(modules.TargetDatabaseKey)
+			mu.Lock()
+			seen = append(seen, database)
+			mu.Unlock()
+			return false, nil
+		},
+	}
+	t.Cleanup(func() { delete(modules.Modules, name) })
+
+	session := connect(t, testScope(t, scopeFile))
+	calls := map[string]map[string]any{
+		"run_module": {
+			"service": name, "targets": []string{inScope},
+			"usernames": []string{"alice"}, "passwords": []string{"Autumn2026"},
+			"database": "XEPDB1",
+		},
+		"spray": sprayArgs(name, map[string]any{"database": "XEPDB1"}),
+	}
+
+	for tool, args := range calls {
+		t.Run(tool, func(t *testing.T) {
+			mu.Lock()
+			seen = nil
+			mu.Unlock()
+
+			if text, isErr := callText(t, session, tool, args); isErr {
+				t.Fatalf("%s failed: %s", tool, text)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(seen) == 0 {
+				t.Fatal("the module was never called")
+			}
+			for i, database := range seen {
+				if database != "XEPDB1" {
+					t.Errorf("call %d saw the database %q, want XEPDB1", i+1, database)
+				}
+			}
+		})
+	}
+}
+
 func TestRunModuleRejectsUnknownService(t *testing.T) {
 	session := connect(t, testScope(t, scopeFile))
 

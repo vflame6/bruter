@@ -139,7 +139,7 @@ func TestCommandLineReachesTheScannerOptions(t *testing.T) {
 		"-N", "7", "-C", "8", "-c", "9", "--no-stats",
 		"-d", "11s", "--timeout", "12s", "-f", "-F", "--max-retries", "13",
 		"--spray", "-O", "user", "--jitter", "3s", "--max-attempts-per-user", "4",
-		"--domain", "corp.local", "--resume", "run.state",
+		"--domain", "corp.local", "--database", "XEPDB1", "--resume", "run.state",
 		"--proxy", "127.0.0.1:1080", "--proxy-auth", "proxyuser:proxypass", "-I", "tun0",
 		"--user-agent", "agent/1.0",
 		"--form-path", "/auth", "--form-user", "login", "--form-pass", "pwd",
@@ -154,7 +154,7 @@ func TestCommandLineReachesTheScannerOptions(t *testing.T) {
 		Delay: 11 * time.Second, Timeout: 12 * time.Second,
 		StopOnSuccess: true, GlobalStop: true, Retries: 13,
 		Spray: true, Order: scanner.OrderUser, Jitter: 3 * time.Second, MaxAttemptsPerUser: 4,
-		Domain: "corp.local", ResumeFile: "run.state",
+		Domain: "corp.local", Database: "XEPDB1", ResumeFile: "run.state",
 		Proxy: "127.0.0.1:1080", ProxyAuthentication: "proxyuser:proxypass", Iface: "tun0",
 		UserAgent: "agent/1.0",
 		FormPath:  "/auth", FormUser: "login", FormPass: "pwd",
@@ -167,6 +167,29 @@ func TestCommandLineReachesTheScannerOptions(t *testing.T) {
 		name := gotFields.Type().Field(i).Name
 		if g, w := gotFields.Field(i).Interface(), wantFields.Field(i).Interface(); !reflect.DeepEqual(g, w) {
 			t.Errorf("Options.%s = %v, want %v", name, g, w)
+		}
+	}
+}
+
+// TestOracleNeedsADatabase: an Oracle listener lets nobody log on without the
+// name of a database, so a run without one could only fail on every host.
+func TestOracleNeedsADatabase(t *testing.T) {
+	cases := []struct {
+		command, database string
+		wantComplaint     bool
+	}{
+		{"oracle", "", true},
+		{"oracle", "XEPDB1", false},
+		{"mysql", "", false},
+		{"all", "", false},
+	}
+	for _, tc := range cases {
+		complaint := missingDatabase(tc.command, tc.database)
+		if got := complaint != ""; got != tc.wantComplaint {
+			t.Errorf("missingDatabase(%q, %q) = %q, want a complaint: %v", tc.command, tc.database, complaint, tc.wantComplaint)
+		}
+		if tc.wantComplaint && !strings.Contains(complaint, "--database") {
+			t.Errorf("missingDatabase(%q, %q) = %q, want it to name --database", tc.command, tc.database, complaint)
 		}
 	}
 }

@@ -65,8 +65,9 @@ var (
 	jitterFlag             = app.Flag("jitter", "Random variation of up to this much, either way, applied to --delay between spray rounds").Default("0s").Duration()
 	maxAttemptsPerUserFlag = app.Flag("max-attempts-per-user", "Cap authentication attempts per username across the whole campaign, attempts in a --resume checkpoint included; aborts once every account reaches it. 0 to disable").Default("0").Int()
 
-	// directory flags
-	domainFlag = app.Flag("domain", "Active Directory or Kerberos realm for modules that need one (kerberos, kerberos-enum). Usernames written as user@REALM override it").Default("").String()
+	// module option flags
+	domainFlag   = app.Flag("domain", "Active Directory or Kerberos realm for modules that need one (kerberos, kerberos-enum). Usernames written as user@REALM override it").Default("").String()
+	databaseFlag = app.Flag("database", "Database to log on to, for modules that need one (oracle: a service name or SID, such as XEPDB1 or ORCL)").Default("").String()
 
 	// mcp flag
 	mcpScopeFlag = app.Flag("mcp-scope", "File listing the hosts and CIDR blocks an MCP client may test, one per line. Without it the server exposes read-only tools only").Default("").String()
@@ -263,6 +264,17 @@ func everyUsernameCarriesRealm(usernameArg, comboArg string) bool {
 	return true
 }
 
+// missingDatabase explains what the oracle module still needs before it can
+// run, or returns "". An Oracle listener serves several databases and lets
+// nobody log on without naming one, so without --database every attempt would
+// fail alike before it was made.
+func missingDatabase(command, database string) string {
+	if command == "oracle" && database == "" {
+		return "the oracle module needs the database to log on to: pass --database with its service name or SID (XEPDB1, ORCL, ...)"
+	}
+	return ""
+}
+
 // credentialInputs is what the command line supplied towards a credential set.
 type credentialInputs struct {
 	username, password, combo string
@@ -404,6 +416,7 @@ func scannerOptions() scanner.Options {
 		MaxAttemptsPerUser: *maxAttemptsPerUserFlag,
 
 		Domain:     *domainFlag,
+		Database:   *databaseFlag,
 		ResumeFile: *resumeFlag,
 
 		FormPath:    *formPathFlag,
@@ -488,6 +501,13 @@ func main() {
 			fmt.Fprintln(os.Stderr, "error: the kerberos modules need a realm: pass --domain corp.local, or write every username as user@REALM")
 			os.Exit(1)
 		}
+	}
+
+	// Piped and scan-file input name their own services, and the oracle
+	// module says what it lacks itself when one of them leads to it.
+	if complaint := missingDatabase(command, *databaseFlag); complaint != "" && !nmapMode && !stdinMode {
+		fmt.Fprintln(os.Stderr, "error: "+complaint)
+		os.Exit(1)
 	}
 
 	// Validate spraying options

@@ -33,7 +33,6 @@ import (
 	"github.com/go-sql-driver/mysql"
 	mssql "github.com/microsoft/go-mssqldb"
 	"github.com/nakagami/firebirdsql"
-	"github.com/sijms/go-ora/v2/network"
 	"github.com/vflame6/bruter/logger"
 	"github.com/vflame6/bruter/utils"
 	"golang.org/x/crypto/ssh"
@@ -1546,9 +1545,9 @@ func TestFirebirdHandlerReadsTheServersError(t *testing.T) {
 
 // --- the modules that go through database/sql ---
 
-// sqlModules are the handlers that open a database/sql handle and ping it.
-// Oracle's does too, and is not among them because it never gets as far as a
-// server (TestOracleHandlerFailsBeforeItConnects).
+// sqlModules are the handlers that open a database/sql handle and have the
+// shared pingSQL read the outcome. Oracle's reads its own, by the server's
+// code, and has its tests in oracle_test.go.
 var sqlModules = map[string]ModuleHandler{
 	"mysql":    MySQLHandler,
 	"mssql":    MSSQLHandler,
@@ -1694,7 +1693,6 @@ func TestSQLRefusalsAreReadFromTheErrorText(t *testing.T) {
 	mysqlDenied := &mysql.MySQLError{Number: 1045, SQLState: [5]byte{'2', '8', '0', '0', '0'}, Message: "Access denied for user 'root'@'10.0.0.9' (using password: YES)"}
 	mssqlFailed := mssql.Error{Number: 18456, State: 8, Class: 14, Message: "login error: Login failed for user 'sa'."}
 	firebirdLogin := &firebirdsql.FbError{GDSCodes: []int{firebirdsql.ISCLogin}, Message: "Your user name and password are not defined. Ask your database administrator to set up a Firebird login.\n"}
-	oracleDenied := &network.OracleError{ErrCode: 1017, ErrMsg: "ORA-01017: invalid username/password; logon denied"}
 
 	cases := []struct {
 		module  string
@@ -1737,25 +1735,12 @@ func TestSQLRefusalsAreReadFromTheErrorText(t *testing.T) {
 		{"firebird", firebirdRefused, "a ping that ran out of time", context.DeadlineExceeded, late, false},
 		{"firebird", firebirdRefused, "a port nothing listens on", dialRefused(3050), !late, false},
 
-		{"oracle", oracleRefused, "ORA-01017, logon denied", oracleDenied, !late, true},
-		{"oracle", oracleRefused, "ORA-01017 from a server that speaks German", &network.OracleError{ErrCode: 1017, ErrMsg: "ORA-01017: Benutzername/Kennwort ungültig; Anmeldung abgelehnt"}, !late, true},
-		{"oracle", oracleRefused, "ORA-00988, missing or invalid password", &network.OracleError{ErrCode: 988, ErrMsg: "ORA-00988: missing or invalid password(s)"}, !late, true},
-		// Pinned as found: the server says this to a client whose password
-		// was right, and the module reads "logon denied".
-		{"oracle", oracleRefused, "ORA-01045, the right password for a user who may not open a session", &network.OracleError{ErrCode: 1045, ErrMsg: "ORA-01045: user SCOTT lacks CREATE SESSION privilege; logon denied"}, !late, true},
-		{"oracle", oracleRefused, "ORA-28000, account locked", &network.OracleError{ErrCode: 28000, ErrMsg: "ORA-28000: The account is locked."}, !late, false},
-		{"oracle", oracleRefused, "ORA-12514, service unknown to the listener", network.NewOracleError(12514), !late, false},
-		{"oracle", oracleRefused, "what the driver says of the module's connection string", errors.New("empty SID and service name"), !late, false},
-		{"oracle", oracleRefused, "a ping that ran out of time", context.DeadlineExceeded, late, false},
-		{"oracle", oracleRefused, "a port nothing listens on", dialRefused(1521), !late, false},
-
 		// Pinned as found: the modules differ on a refusal that comes back
 		// when the ping's time is already up. MySQL and MSSQL read it for
-		// what it says; Firebird and Oracle do not read an error that late.
+		// what it says; Firebird does not read an error that late.
 		{"mysql", mysqlRefused, "access denied, as the time runs out", mysqlDenied, late, true},
 		{"mssql", mssqlRefused, "login failed, as the time runs out", mssqlFailed, late, true},
 		{"firebird", firebirdRefused, "isc_login, as the time runs out", firebirdLogin, late, false},
-		{"oracle", oracleRefused, "ORA-01017, as the time runs out", oracleDenied, late, false},
 	}
 
 	for _, tc := range cases {
@@ -1861,23 +1846,6 @@ func TestSQLHandlersStopWhenTheRunIsCancelled(t *testing.T) {
 				t.Fatal("handler is still waiting on the server, long after the run was cancelled")
 			}
 		})
-	}
-}
-
-// TestOracleHandlerFailsBeforeItConnects is pinned as found: the connection
-// string the module builds names no service, and the driver turns that down
-// before it dials. Every attempt is an error and no server is ever contacted,
-// so nothing else about this module can be shown against a server.
-func TestOracleHandlerFailsBeforeItConnects(t *testing.T) {
-	var connections atomic.Int32
-	target := startServer(t, func(net.Conn) { connections.Add(1) })
-
-	ok, err := attempt(t, OracleHandler, target, "system", "oracle")
-	if ok || err == nil || !strings.Contains(err.Error(), "empty SID and service name") {
-		t.Errorf("handler returned (%v, %v), want the driver's error about a missing service name", ok, err)
-	}
-	if n := connections.Load(); n != 0 {
-		t.Errorf("the target was contacted %d time(s), want none", n)
 	}
 }
 

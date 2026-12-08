@@ -132,6 +132,19 @@ pre-authentication disabled, which are AS-REP roastable.
 Both modules need a realm, from `--domain` or usernames written as
 `user@REALM`.
 
+## Oracle
+
+```shell
+bruter oracle -t 10.10.20.40 --database ORCL -u users.txt -p pw.txt
+```
+
+`oracle` needs `--database`: the listener lets nobody log on without the name
+of a database. It takes a service name (`XEPDB1`, `ORCL.corp.local`) or a SID;
+ask for it, or take it from a SID-guessing tool. A default Oracle profile
+locks an account for a day after ten failed logons, so keep the password list
+per account below that. A locked account answers every password alike; bruter
+says so once and moves on.
+
 ## Reading the output
 
 A successful login is reported as `[module] host:port [username] [password]`. With `-j` each

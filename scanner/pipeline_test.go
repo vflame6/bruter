@@ -440,18 +440,21 @@ func TestPipelineNeverReportsTheReachabilityProbe(t *testing.T) {
 }
 
 // TestRunOptionsReachTheModuleFromTheFirstProbeOn: options such as --domain
-// travel to a module on the target. Whichever way a target reaches a module, it
-// has to carry them already, the reachability probe included: the Kerberos
-// modules cannot even ask without a realm.
+// and --database travel to a module on the target. Whichever way a target
+// reaches a module, it has to carry them already, the reachability probe
+// included: the Kerberos modules cannot even ask without a realm, nor the
+// Oracle one without a database.
 func TestRunOptionsReachTheModuleFromTheFirstProbeOn(t *testing.T) {
+	type options struct{ realm, database string }
 	var (
-		mu     sync.Mutex
-		realms []string
+		mu   sync.Mutex
+		seen []options
 	)
 	handler := func(_ context.Context, _ *utils.ProxyAwareDialer, _ time.Duration, target *modules.Target, _ *modules.Credential) (bool, error) {
 		realm, _ := target.GetExtra(modules.TargetDomainKey)
+		database, _ := target.GetExtra(modules.TargetDatabaseKey)
 		mu.Lock()
-		realms = append(realms, realm)
+		seen = append(seen, options{realm, database})
 		mu.Unlock()
 		return false, nil
 	}
@@ -472,19 +475,19 @@ func TestRunOptionsReachTheModuleFromTheFirstProbeOn(t *testing.T) {
 
 	for name, run := range paths {
 		t.Run(name, func(t *testing.T) {
-			realms = nil
+			seen = nil
 			run(t, &Options{
-				Command: "svc", Threads: 1, Domain: "corp.local",
+				Command: "svc", Threads: 1, Domain: "corp.local", Database: "XEPDB1",
 				UsernameList: []string{"alice"}, PasswordList: []string{"p1"},
 			})
 
 			// The probe and the one wordlist pair.
-			if len(realms) != 2 {
-				t.Fatalf("the module was called %d time(s), want 2", len(realms))
+			if len(seen) != 2 {
+				t.Fatalf("the module was called %d time(s), want 2", len(seen))
 			}
-			for i, realm := range realms {
-				if realm != "corp.local" {
-					t.Errorf("call %d saw the realm %q, want corp.local", i+1, realm)
+			for i, got := range seen {
+				if want := (options{"corp.local", "XEPDB1"}); got != want {
+					t.Errorf("call %d saw %+v, want %+v", i+1, got, want)
 				}
 			}
 		})

@@ -214,6 +214,7 @@ type runModuleInput struct {
 	Passwords     []string `json:"passwords,omitempty" jsonschema:"passwords to try"`
 	UseDefaults   bool     `json:"use_defaults,omitempty" jsonschema:"use the built-in username and password wordlists"`
 	Domain        string   `json:"domain,omitempty" jsonschema:"Active Directory or Kerberos realm; required by the kerberos modules"`
+	Database      string   `json:"database,omitempty" jsonschema:"database to log on to, a service name or SID; required by the oracle module"`
 	Threads       int      `json:"threads,omitempty" jsonschema:"parallel attempts per host, default 5"`
 	TimeoutSecs   int      `json:"timeout_seconds,omitempty" jsonschema:"per-connection timeout in seconds, default 10"`
 	StopOnSuccess bool     `json:"stop_on_success,omitempty" jsonschema:"stop testing a host once valid credentials are found"`
@@ -226,6 +227,7 @@ type sprayInput struct {
 	Usernames          []string `json:"usernames" jsonschema:"accounts to spray"`
 	Passwords          []string `json:"passwords" jsonschema:"passwords to try, one per round"`
 	Domain             string   `json:"domain,omitempty" jsonschema:"Active Directory or Kerberos realm; required by the kerberos modules"`
+	Database           string   `json:"database,omitempty" jsonschema:"database to log on to, a service name or SID; required by the oracle module"`
 	DelaySecs          int      `json:"delay_seconds" jsonschema:"pause between rounds in seconds; required, and should match the domain lockout observation window"`
 	JitterSecs         int      `json:"jitter_seconds,omitempty" jsonschema:"random variation either way on the round delay, must not exceed it"`
 	MaxAttemptsPerUser int      `json:"max_attempts_per_user" jsonschema:"required; stop after this many attempts per account across the whole session, counting every host. Set it below the domain lockout threshold"`
@@ -279,7 +281,7 @@ func registerActiveTools(server *mcp.Server, scope *Scope) {
 			"because this tool has no per-account limit.",
 		Annotations: destructive(),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in runModuleInput) (*mcp.CallToolResult, runOutput, error) {
-		opts, cleanup, err := baseOptions(in.Service, in.Usernames, in.Passwords, in.UseDefaults, in.Domain, in.TimeoutSecs)
+		opts, cleanup, err := baseOptions(in.Service, in.Usernames, in.Passwords, in.UseDefaults, in.Domain, in.Database, in.TimeoutSecs)
 		if cleanup != nil {
 			defer cleanup()
 		}
@@ -303,7 +305,7 @@ func registerActiveTools(server *mcp.Server, scope *Scope) {
 			"max_attempts_per_user set below the domain lockout threshold.",
 		Annotations: destructive(),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in sprayInput) (*mcp.CallToolResult, runOutput, error) {
-		opts, cleanup, err := baseOptions(in.Service, in.Usernames, in.Passwords, false, in.Domain, in.TimeoutSecs)
+		opts, cleanup, err := baseOptions(in.Service, in.Usernames, in.Passwords, false, in.Domain, in.Database, in.TimeoutSecs)
 		if cleanup != nil {
 			defer cleanup()
 		}
@@ -363,7 +365,7 @@ func checkTargets(scope *Scope, targets []string) error {
 // baseOptions builds the scanner options shared by both active tools. The
 // returned cleanup removes the temporary wordlist and output files and is
 // always safe to call.
-func baseOptions(service string, usernames, passwords []string, useDefaults bool, domain string, timeoutSecs int) (*scanner.Options, func(), error) {
+func baseOptions(service string, usernames, passwords []string, useDefaults bool, domain, database string, timeoutSecs int) (*scanner.Options, func(), error) {
 	if _, ok := modules.Modules[service]; !ok {
 		return nil, nil, fmt.Errorf("unknown service %q; call list_services", service)
 	}
@@ -378,6 +380,7 @@ func baseOptions(service string, usernames, passwords []string, useDefaults bool
 		Command:            service,
 		Defaults:           useDefaults,
 		Domain:             domain,
+		Database:           database,
 		ConcurrentServices: 1,
 		Parallel:           1,
 		Threads:            1,

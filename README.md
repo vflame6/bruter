@@ -70,6 +70,11 @@ data stores and C2 panels as readily as it does SSH.
 host for a user. Their servers only answer a client that connects from a source
 port below 1024, so both have to be run as root.
 
+`oracle` needs `--database`: an Oracle listener serves several databases and
+lets nobody log on without naming one, by service name (`XEPDB1`, `ORCL`) or
+by SID. Mind the wordlist length: a default Oracle profile locks an account
+for a day after ten failed logons.
+
 ## Usage
 
 ```
@@ -133,6 +138,9 @@ Flags:
       --domain=""                Active Directory or Kerberos realm for modules
                                  that need one (kerberos, kerberos-enum).
                                  Usernames written as user@REALM override it
+      --database=""              Database to log on to, for modules that need
+                                 one (oracle: a service name or SID, such as
+                                 XEPDB1 or ORCL)
       --mcp-scope=""             File listing the hosts and CIDR blocks an MCP
                                  client may test, one per line. Without it the
                                  server exposes read-only tools only
@@ -218,6 +226,12 @@ bruter ssh -t targets.txt -u users.txt -p passwords.txt -C 50 -c 5
 
 ```shell
 bruter mysql -t 10.0.0.5:3306 --defaults
+```
+
+**Oracle, which has to be told the database:**
+
+```shell
+bruter oracle -t 10.0.0.7 --database ORCL --defaults
 ```
 
 **Quick credential checks (username as password, blank, reversed):**

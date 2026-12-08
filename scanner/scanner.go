@@ -64,6 +64,7 @@ type Options struct {
 	ServiceFilter       string // --service: filter services in all mode
 	Vulns               bool   // --vulns: run auth vulnerability checks and protocol default creds only
 	Domain              string // --domain: AD/Kerberos realm, passed to modules via Target.Extra
+	Database            string // --database: database to log on to, passed to modules via Target.Extra
 
 	// http-form: where the login form goes and how to read the answer.
 	FormPath    string // --form-path
@@ -248,6 +249,9 @@ func (s *Scanner) printDashboard(cfg dashboardConfig) {
 	}
 	if o.Domain != "" {
 		fmt.Printf(" [+] Realm:               %s\n", strings.ToUpper(o.Domain))
+	}
+	if o.Database != "" {
+		fmt.Printf(" [+] Database:            %s\n", o.Database)
 	}
 	fmt.Println("-------------------------------------------------------")
 }
@@ -697,6 +701,7 @@ func (s *Scanner) ParallelHandler(ctx context.Context, wg *sync.WaitGroup, modul
 func (s *Scanner) annotateTarget(target *modules.Target) {
 	extras := []struct{ key, value string }{
 		{modules.TargetDomainKey, s.Opts.Domain},
+		{modules.TargetDatabaseKey, s.Opts.Database},
 		{modules.FormPathKey, s.Opts.FormPath},
 		{modules.FormUserKey, s.Opts.FormUser},
 		{modules.FormPassKey, s.Opts.FormPass},
