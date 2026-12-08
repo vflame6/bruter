@@ -54,6 +54,7 @@ func newTestScanner(opts *Options) *Scanner {
 		Attempts:   &atomic.Int64{},
 		Successes:  &atomic.Int64{},
 		globalDone: &atomic.Bool{},
+		unanswered: newUnanswered(),
 	}
 }
 
@@ -378,7 +379,7 @@ func TestProbe_SuccessWithEncryption(t *testing.T) {
 	s := newTestScanner(&Options{Threads: 1})
 	target := newTestTarget("127.0.0.1", 22)
 
-	reachable, defaultCreds := s.probe(context.Background(), module, target)
+	reachable, defaultCreds, _ := s.probe(context.Background(), module, target)
 	if !reachable {
 		t.Error("expected reachable=true")
 	}
@@ -410,7 +411,7 @@ func TestProbe_FallbackToPlaintext(t *testing.T) {
 	s := newTestScanner(&Options{Threads: 1})
 	target := newTestTarget("127.0.0.1", 22)
 
-	reachable, defaultCreds := s.probe(context.Background(), module, target)
+	reachable, defaultCreds, _ := s.probe(context.Background(), module, target)
 	if !reachable {
 		t.Error("expected reachable=true on plaintext fallback")
 	}
@@ -436,7 +437,7 @@ func TestProbe_Unreachable(t *testing.T) {
 	s := newTestScanner(&Options{Threads: 1})
 	target := newTestTarget("127.0.0.1", 22)
 
-	reachable, _ := s.probe(context.Background(), module, target)
+	reachable, _, _ := s.probe(context.Background(), module, target)
 	if reachable {
 		t.Error("expected reachable=false")
 	}

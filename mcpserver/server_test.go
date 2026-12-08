@@ -390,6 +390,43 @@ func TestActiveToolsPassTheDatabaseOn(t *testing.T) {
 	}
 }
 
+// TestRunModuleSaysWhatItCouldNotTest: an attempt that got no answer has not
+// tested its credential. A client that is only told what was found would take
+// the rest for refused.
+func TestRunModuleSaysWhatItCouldNotTest(t *testing.T) {
+	name := fakeModuleTag + "untested"
+	modules.Modules[name] = modules.Module{
+		DefaultPort:          9,
+		SkipDefaultCredProbe: true,
+		Handler: func(_ context.Context, _ *utils.ProxyAwareDialer, _ time.Duration, _ *modules.Target, cred *modules.Credential) (bool, error) {
+			if cred.Password == "hunter2" {
+				return false, fmt.Errorf("connection reset by peer")
+			}
+			return false, nil
+		},
+	}
+	t.Cleanup(func() { delete(modules.Modules, name) })
+	session := connect(t, testScope(t, scopeFile))
+
+	text, isErr := callText(t, session, "run_module", map[string]any{
+		"service": name, "targets": []string{inScope},
+		"usernames": []string{"admin"}, "passwords": []string{"toor", "hunter2"},
+	})
+	if isErr {
+		t.Fatalf("run_module failed: %s", text)
+	}
+	var out runOutput
+	if err := json.Unmarshal([]byte(text), &out); err != nil {
+		t.Fatalf("parse output %q: %v", text, err)
+	}
+	if out.Untested != 1 {
+		t.Errorf("untested = %d, want 1: %s", out.Untested, text)
+	}
+	if !strings.Contains(out.Explanation, "got no answer") {
+		t.Errorf("explanation = %q, want it to say that a credential got no answer", out.Explanation)
+	}
+}
+
 func TestRunModuleRejectsUnknownService(t *testing.T) {
 	session := connect(t, testScope(t, scopeFile))
 

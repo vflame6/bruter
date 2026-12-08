@@ -1,16 +1,21 @@
 package scanner
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/vflame6/bruter/logger"
 	"github.com/vflame6/bruter/scanner/modules"
 	"github.com/vflame6/bruter/utils"
 )
@@ -778,6 +783,131 @@ func TestRunSprayChargesOnlyTheAttemptsItMade(t *testing.T) {
 		if budget.remaining([]string{user}) != 1 {
 			t.Errorf("%s was never tried but has no budget left", user)
 		}
+	}
+}
+
+// TestRunSprayLeavesOutATargetThatAcceptsAnyCredential: the reachability probe
+// of a spray is a made-up principal already. A host that says yes to it would
+// say yes to every pair of the campaign.
+func TestRunSprayLeavesOutATargetThatAcceptsAnyCredential(t *testing.T) {
+	rec := &recorder{}
+	record := rec.handler()
+	registerTestModule(t, "spraytest-open", modules.Module{
+		DefaultPort: 9,
+		Handler: func(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *modules.Target, cred *modules.Credential) (bool, error) {
+			_, _ = record(ctx, dialer, timeout, target, cred)
+			return true, nil
+		},
+	})
+
+	hits := filepath.Join(t.TempDir(), "hits.txt")
+	file, err := os.Create(hits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newSprayScanner(&Options{
+		Parallel: 1, Threads: 1, Timeout: time.Second,
+		Delay: time.Millisecond, Spray: true, NoStats: true,
+		UsernameList: []string{"alice", "bob"},
+		PasswordList: []string{"p1"},
+		OutputFile:   file,
+	})
+	if err := returns(t, func() error { return s.RunSpray(context.Background(), "spraytest-open", "127.0.0.1:9") }); err != nil {
+		t.Fatalf("RunSpray: %v", err)
+	}
+
+	if tried := wordlistAttempts(rec, "alice", "bob"); len(tried) != 0 {
+		t.Errorf("the campaign went on against the host: %+v", tried)
+	}
+	written, err := os.ReadFile(hits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(written), "["+AnyCredentialCheck+"] 127.0.0.1:9 [] []\n"; got != want {
+		t.Errorf("results written:\n got %q\nwant %q", got, want)
+	}
+}
+
+// TestRunSprayCountsWhatALockedAccountKeptFromBeingTested: a spray meets
+// locked accounts more than any other run. Their passwords are counted as
+// untested, once each and as that, and the host stays in the campaign.
+func TestRunSprayCountsWhatALockedAccountKeptFromBeingTested(t *testing.T) {
+	rec := &recorder{}
+	record := rec.handler()
+	registerTestModule(t, "spraytest-locked", modules.Module{
+		DefaultPort: 9,
+		Handler: func(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *modules.Target, cred *modules.Credential) (bool, error) {
+			_, _ = record(ctx, dialer, timeout, target, cred)
+			if cred.Username == "alice" {
+				return false, fmt.Errorf("svc: account alice is locked: %w", modules.ErrAccountLocked)
+			}
+			return false, nil
+		},
+	})
+
+	s := newSprayScanner(&Options{
+		Parallel: 1, Threads: 1, Timeout: time.Second, Retries: 1,
+		Delay: time.Millisecond, Spray: true, NoStats: true,
+		UsernameList: []string{"alice", "bob"},
+		PasswordList: []string{"p1", "p2"},
+	})
+	if err := returns(t, func() error { return s.RunSpray(context.Background(), "spraytest-locked", "127.0.0.1:9") }); err != nil {
+		t.Fatalf("RunSpray: %v", err)
+	}
+
+	// Both rounds ran in full: the lock was not held against the host.
+	if tried := wordlistAttempts(rec, "alice", "bob"); len(tried) != 4 {
+		t.Errorf("%d attempt(s) were made, want all 4: %+v", len(tried), tried)
+	}
+	if got := s.Untested(); got != 2 {
+		t.Errorf("%d credential(s) counted as untested, want alice's 2", got)
+	}
+
+	var out bytes.Buffer
+	logger.SetOutput(&out)
+	defer logger.SetOutput(os.Stdout)
+	s.unanswered.report("")
+	if said := out.String(); strings.Contains(said, "got no answer") || !strings.Contains(said, "2 credential(s) were not tested: the server turned the account down") {
+		t.Errorf("the run ends with %q, want alice's two passwords under the lock alone", said)
+	}
+}
+
+// TestRunSprayLeavesOutATargetWithNothingToTest: such a target is no use to
+// a campaign, and what it is open to is for the module's checks, which a
+// spray does not make. The operator is told where they are made.
+func TestRunSprayLeavesOutATargetWithNothingToTest(t *testing.T) {
+	rec := &recorder{}
+	record := rec.handler()
+	registerTestModule(t, "spraytest-nothing", modules.Module{
+		DefaultPort: 9,
+		Handler: func(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *modules.Target, cred *modules.Credential) (bool, error) {
+			_, _ = record(ctx, dialer, timeout, target, cred)
+			return false, fmt.Errorf("svc: the server asks for no password: %w", modules.ErrNothingToTest)
+		},
+	})
+
+	var out bytes.Buffer
+	logger.SetOutput(&out)
+	defer logger.SetOutput(os.Stdout)
+
+	s := newSprayScanner(&Options{
+		Parallel: 1, Threads: 1, Timeout: time.Second,
+		Delay: time.Millisecond, Spray: true, NoStats: true,
+		UsernameList: []string{"alice"},
+		PasswordList: []string{"p1"},
+	})
+	if err := returns(t, func() error { return s.RunSpray(context.Background(), "spraytest-nothing", "127.0.0.1:9") }); err != nil {
+		t.Fatalf("RunSpray: %v", err)
+	}
+
+	if tried := wordlistAttempts(rec, "alice"); len(tried) != 0 {
+		t.Errorf("the campaign went on against the host: %+v", tried)
+	}
+	if want := "127.0.0.1:9 is left out of the spray; a run without --spray makes the module's checks on it"; !strings.Contains(out.String(), want) {
+		t.Errorf("the console says %q, want it to hold %q", out.String(), want)
+	}
+	if got := s.Untested(); got != 0 {
+		t.Errorf("%d credential(s) counted as untested, want none", got)
 	}
 }
 

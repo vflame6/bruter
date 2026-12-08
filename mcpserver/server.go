@@ -214,7 +214,7 @@ type runModuleInput struct {
 	Passwords     []string `json:"passwords,omitempty" jsonschema:"passwords to try"`
 	UseDefaults   bool     `json:"use_defaults,omitempty" jsonschema:"use the built-in username and password wordlists"`
 	Domain        string   `json:"domain,omitempty" jsonschema:"Active Directory or Kerberos realm; required by the kerberos modules"`
-	Database      string   `json:"database,omitempty" jsonschema:"database to log on to, a service name or SID; required by the oracle module"`
+	Database      string   `json:"database,omitempty" jsonschema:"database to log on to: a service name or SID, required by the oracle module; a path or alias for firebird"`
 	Threads       int      `json:"threads,omitempty" jsonschema:"parallel attempts per host, default 5"`
 	TimeoutSecs   int      `json:"timeout_seconds,omitempty" jsonschema:"per-connection timeout in seconds, default 10"`
 	StopOnSuccess bool     `json:"stop_on_success,omitempty" jsonschema:"stop testing a host once valid credentials are found"`
@@ -227,7 +227,7 @@ type sprayInput struct {
 	Usernames          []string `json:"usernames" jsonschema:"accounts to spray"`
 	Passwords          []string `json:"passwords" jsonschema:"passwords to try, one per round"`
 	Domain             string   `json:"domain,omitempty" jsonschema:"Active Directory or Kerberos realm; required by the kerberos modules"`
-	Database           string   `json:"database,omitempty" jsonschema:"database to log on to, a service name or SID; required by the oracle module"`
+	Database           string   `json:"database,omitempty" jsonschema:"database to log on to: a service name or SID, required by the oracle module; a path or alias for firebird"`
 	DelaySecs          int      `json:"delay_seconds" jsonschema:"pause between rounds in seconds; required, and should match the domain lockout observation window"`
 	JitterSecs         int      `json:"jitter_seconds,omitempty" jsonschema:"random variation either way on the round delay, must not exceed it"`
 	MaxAttemptsPerUser int      `json:"max_attempts_per_user" jsonschema:"required; stop after this many attempts per account across the whole session, counting every host. Set it below the domain lockout threshold"`
@@ -249,6 +249,7 @@ type runOutput struct {
 	Attempts    int64           `json:"attempts"`
 	Found       []credentialHit `json:"found"`
 	TimedOut    bool            `json:"timed_out"`
+	Untested    int             `json:"untested"`
 	Explanation string          `json:"explanation,omitempty"`
 }
 
@@ -457,9 +458,15 @@ func execute(ctx context.Context, opts *scanner.Options, targets []string, maxRu
 		Attempts: s.Attempts.Load(),
 		Found:    found,
 		TimedOut: runCtx.Err() != nil,
+		Untested: s.Untested(),
 	}
 	if out.TimedOut {
 		out.Explanation = fmt.Sprintf("stopped after %s; results so far are complete but the credential set was not exhausted", limit)
+	}
+	if out.Untested > 0 {
+		// Not refused: nobody answered. Leaving it unsaid would have the
+		// client take these credentials for wrong ones.
+		out.Explanation = strings.TrimSpace(out.Explanation + fmt.Sprintf(" %d credential(s) were not tested: they got no answer from the target, or the account was locked at the time; they are not known to be wrong", out.Untested))
 	}
 	if out.Found == nil {
 		out.Found = []credentialHit{}

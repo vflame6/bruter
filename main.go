@@ -67,7 +67,7 @@ var (
 
 	// module option flags
 	domainFlag   = app.Flag("domain", "Active Directory or Kerberos realm for modules that need one (kerberos, kerberos-enum). Usernames written as user@REALM override it").Default("").String()
-	databaseFlag = app.Flag("database", "Database to log on to, for modules that need one (oracle: a service name or SID, such as XEPDB1 or ORCL)").Default("").String()
+	databaseFlag = app.Flag("database", "Database to log on to: a service name or SID for oracle, which needs one (XEPDB1, ORCL); a path or alias for firebird; a database other than postgres for postgres").Default("").String()
 
 	// mcp flag
 	mcpScopeFlag = app.Flag("mcp-scope", "File listing the hosts and CIDR blocks an MCP client may test, one per line. Without it the server exposes read-only tools only").Default("").String()

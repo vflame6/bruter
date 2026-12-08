@@ -29,7 +29,12 @@ type Scanner struct {
 	Successes   *atomic.Int64 // total successful logins found
 	TargetCount int64         // total number of targets (set before progress starts)
 	globalDone  *atomic.Bool  // set true on first success when GlobalStop=true
+	unanswered  *unanswered   // credentials whose attempts all ended in an error
 }
+
+// AnyCredentialCheck is the name a target is reported under when it accepts a
+// credential that was made up on the spot.
+const AnyCredentialCheck = "any-credential"
 
 type Options struct {
 	Usernames           string
@@ -484,6 +489,7 @@ func NewScanner(options *Options) (*Scanner, error) {
 		Attempts:   &atomic.Int64{},
 		Successes:  &atomic.Int64{},
 		globalDone: &atomic.Bool{},
+		unanswered: newUnanswered(),
 	}
 
 	return &s, nil
@@ -545,6 +551,7 @@ func (r *run) end(ctx context.Context) {
 
 	logger.Infof("Done: %d credential pairs tried, %d successful logins found",
 		s.Attempts.Load(), s.Successes.Load())
+	s.unanswered.report(s.Opts.ResumeFile)
 	if ctx.Err() != nil {
 		logger.Infof("Interrupted")
 	}
@@ -650,31 +657,60 @@ func (s *Scanner) ParallelHandler(ctx context.Context, wg *sync.WaitGroup, modul
 			break
 		}
 
-		s.annotateTarget(target)
+		s.runTarget(ctx, module, target)
+	}
+}
 
-		// probe target: check reachability, TLS fallback, and default credentials
-		reachable, defaultCredsWork := s.probe(ctx, module, target)
-		if !reachable {
-			continue
+// runTarget sends one target through the stages.
+func (s *Scanner) runTarget(ctx context.Context, module *modules.Module, target *modules.Target) {
+	s.annotateTarget(target)
+
+	// probe target: check reachability, TLS fallback, and default credentials
+	reachable, defaultCredsWork, anyCredential := s.probe(ctx, module, target)
+	if !reachable {
+		return
+	}
+
+	// A target that accepts whatever it is sent would have every credential
+	// tried on it reported as valid. That it checks none is the finding, and
+	// it is reported as such. There is nothing for a wordlist to find on it,
+	// and the module's checks, which have handlers of their own, still have
+	// their say where they were asked for.
+	if anyCredential {
+		s.reportAnyCredential(target)
+		if s.Opts.Vulns {
+			s.runVulnChecks(ctx, module, target)
 		}
+		return
+	}
 
-		if defaultCredsWork {
-			s.report(target, s.Opts.Command, modules.Credential{Username: module.DefaultUsername, Password: module.DefaultPassword})
-			if s.Opts.StopOnSuccess || s.Opts.GlobalStop {
-				continue
-			}
+	// So with a target that asks for no credential in the first place, which
+	// the module has said on the console. A notice is no result, though, and
+	// what kind of open service this is, is for the module's checks to
+	// report. They are all there is to do here, so they are made whether
+	// --vulns asked for them or not.
+	if nothingToTest(target) {
+		s.runVulnChecks(ctx, module, target)
+		return
+	}
+
+	if defaultCredsWork {
+		s.report(target, s.Opts.Command, modules.Credential{Username: module.DefaultUsername, Password: module.DefaultPassword})
+		if s.Opts.StopOnSuccess || s.Opts.GlobalStop {
+			return
 		}
+	}
 
-		// run vuln checks and default creds when --vulns or --defaults is set
-		if s.Opts.Vulns && s.runVulnStage(ctx, module, target) {
-			continue
-		}
+	// The credentials whose attempt ends in an error, to be tried once more.
+	later := &retryList{}
 
-		// skip wordlist brute-force when --vulns is set without --defaults
-		if s.Opts.Vulns && !s.Opts.Defaults {
-			continue
-		}
+	// run vuln checks and default creds when --vulns or --defaults is set
+	if s.Opts.Vulns && s.runVulnStage(ctx, module, target, later) {
+		return
+	}
 
+	// the wordlist, unless --vulns is set without --defaults
+	if !s.Opts.Vulns || s.Opts.Defaults {
 		// wait for delay before start
 		if s.Opts.Delay > 0 {
 			time.Sleep(s.Opts.Delay)
@@ -686,14 +722,68 @@ func (s *Scanner) ParallelHandler(ctx context.Context, wg *sync.WaitGroup, modul
 		go SendCredentials(ctx, credentials, s.Opts.UsernameList, s.Opts.PasswordList, s.Opts.ComboList, s.Opts.Order, done)
 
 		// run threads
+		handler := later.collecting(module.Handler)
 		var threadWg sync.WaitGroup
 		for i := 0; i < s.Opts.Threads; i++ {
 			threadWg.Add(1)
-			go s.ThreadHandler(ctx, &threadWg, credentials, module.Handler, target)
+			go s.ThreadHandler(ctx, &threadWg, credentials, handler, target)
 		}
 		threadWg.Wait()
 		close(done) // signal SendCredentials to stop if still running
 	}
+
+	if nothingToTest(target) {
+		// A credential of the list brought out what the probe's did not, and
+		// the list ended there. The checks, unless they have been made.
+		if !s.Opts.Vulns {
+			s.runVulnChecks(ctx, module, target)
+		}
+		return
+	}
+
+	s.tryAgain(ctx, module, target, later)
+}
+
+// tryAgain is the second pass over a target: every credential whose attempt
+// ended in an error is put to it once more. It comes after the rest of the
+// list and goes one at a time, because what fails an attempt is most often a
+// server that was asked too much at once. What gets no answer this time
+// either is counted, for the end of the run to report.
+func (s *Scanner) tryAgain(ctx context.Context, module *modules.Module, target *modules.Target, later *retryList) {
+	creds := later.take()
+	if len(creds) == 0 {
+		return
+	}
+
+	var left int
+	givenUp := false
+	for i := range creds {
+		if ctx.Err() != nil || (s.Opts.GlobalStop && s.globalDone.Load()) || (s.Opts.StopOnSuccess && targetSucceeded(target)) {
+			// The run or the target is over: what is left was not needed.
+			return
+		}
+		if s.Opts.Retries > 0 && targetRetries(target) >= s.Opts.Retries {
+			left += len(creds) - i
+			givenUp = true
+			break
+		}
+		if s.Opts.State.Done(target.OriginalTarget, s.Opts.Command, creds[i].Username, creds[i].Password) {
+			continue
+		}
+		// What meets a locked account this time is counted as that, where
+		// the attempt is read.
+		if err := s.attempt(ctx, module.Handler, target, &creds[i], false); err != nil && !errors.Is(err, modules.ErrAccountLocked) {
+			left++
+		}
+	}
+	s.unanswered.add(target.Addr(), left, givenUp)
+}
+
+// reportAnyCredential reports a target that accepted a credential made up for
+// the check, and says on the console what that means for the run.
+func (s *Scanner) reportAnyCredential(target *modules.Target) {
+	logger.Failf("%s accepted a credential that was made up for the check: it does not tell one from another, so nothing more is tried on it", target.Addr())
+	s.report(target, AnyCredentialCheck, modules.Credential{})
 }
 
 // annotateTarget attaches run options that modules need but cannot reach
@@ -717,9 +807,10 @@ func (s *Scanner) annotateTarget(target *modules.Target) {
 	}
 }
 
-// probe checks if a target is reachable and whether default credentials work.
-// Returns (reachable, defaultCredsWork).
-func (s *Scanner) probe(ctx context.Context, module *modules.Module, target *modules.Target) (bool, bool) {
+// probe checks if a target is reachable and what its first answer is worth.
+// It returns whether the target answered, whether the module's default
+// credentials work on it, and whether it accepts any credential at all.
+func (s *Scanner) probe(ctx context.Context, module *modules.Module, target *modules.Target) (reachable, defaultCredsWork, anyCredential bool) {
 	// Modules that are given no password answer "this account exists" or
 	// "this account is trusted", so a default-credential probe against them
 	// would be reported as a recovered password that was never checked.
@@ -740,16 +831,67 @@ func (s *Scanner) probe(ctx context.Context, module *modules.Module, target *mod
 	}
 
 	valid, err := s.answers(ctx, module, target, cred)
+	if errors.Is(err, modules.ErrNothingToTest) {
+		// Reached, and no credential to find on it: runTarget takes it from
+		// the mark on the target.
+		logger.Debugf("%s answered, with nothing to test: %v", target.Addr(), err)
+		target.SetExtra(nothingToTestKey, "yes")
+		return true, false, false
+	}
+	if errors.Is(err, modules.ErrAccountLocked) {
+		// Reached, and the account of the probe is locked: an answer about
+		// that account, which leaves its credential untested and the target
+		// as good as any.
+		logger.Debugf("%s answered; the account of the probe is locked: %v", target.Addr(), err)
+		if report {
+			s.unanswered.addLocked(target.Addr(), 1)
+		}
+		return true, false, false
+	}
 	if err != nil {
 		logger.Debugf("failed to connect to %s:%d: %v", target.IP, target.Port, err)
-		return false, false
+		return false, false, false
+	}
+	if !valid {
+		return true, false, false
 	}
 
-	found := valid && report
-	if found {
-		markSucceeded(target)
+	// A yes is worth something only from a target that can say no. Where the
+	// probe was a made-up principal, the yes was to that. Where it was the
+	// default credentials, a made-up one is put to the target as well: an
+	// attempt more, and only on a target that has just said yes.
+	if !report || s.acceptsMadeUpCredential(ctx, module, target) {
+		return true, false, true
 	}
-	return true, found
+
+	markSucceeded(target)
+	return true, true, false
+}
+
+// nothingToTestKey marks a target whose probe was answered with
+// modules.ErrNothingToTest.
+const nothingToTestKey = "nothing_to_test"
+
+// nothingToTest reports whether the probe found the target to have no
+// credential to find.
+func nothingToTest(target *modules.Target) bool {
+	_, marked := target.GetExtra(nothingToTestKey)
+	return marked
+}
+
+// acceptsMadeUpCredential puts a credential to the target that cannot be
+// valid anywhere, and reports whether the target accepted it. No answer is
+// not a yes.
+func (s *Scanner) acceptsMadeUpCredential(ctx context.Context, module *modules.Module, target *modules.Target) bool {
+	cred := s.anonymousProbeCredential()
+	logger.Debugf("%s accepted the default credentials; trying a made-up one to see what that is worth", target.Addr())
+
+	valid, err := module.Handler(ctx, s.Opts.ProxyDialer, s.Opts.Timeout, target, cred)
+	if err != nil {
+		logger.Debugf("the made-up credential got no answer from %s: %v", target.Addr(), err)
+		return false
+	}
+	return valid
 }
 
 // answers runs the module against the target with encryption and, if the
@@ -759,11 +901,12 @@ func (s *Scanner) probe(ctx context.Context, module *modules.Module, target *mod
 func (s *Scanner) answers(ctx context.Context, module *modules.Module, target *modules.Target, cred *modules.Credential) (valid bool, err error) {
 	// target.Encryption defaults to true
 	valid, err = module.Handler(ctx, s.Opts.ProxyDialer, s.Opts.Timeout, target, cred)
-	if err == nil {
-		return valid, nil
+	if err == nil || errors.Is(err, modules.ErrNothingToTest) || errors.Is(err, modules.ErrAccountLocked) {
+		// Answered, this way.
+		return valid, err
 	}
 
-	logger.Debugf("%s did not answer with encryption, trying plaintext", target.Addr())
+	logger.Debugf("%s did not answer with encryption (%v), trying plaintext", target.Addr(), err)
 	target.Encryption = false
 	return module.Handler(ctx, s.Opts.ProxyDialer, s.Opts.Timeout, target, cred)
 }
@@ -800,31 +943,75 @@ func (s *Scanner) probeRealm() string {
 // module defines (e.g. ssh-hole, anonymous login), then its known default
 // credentials. It returns true when the target is finished and the wordlist
 // must not run.
-func (s *Scanner) runVulnStage(ctx context.Context, module *modules.Module, target *modules.Target) bool {
+func (s *Scanner) runVulnStage(ctx context.Context, module *modules.Module, target *modules.Target, later *retryList) bool {
+	if s.runVulnChecks(ctx, module, target) {
+		return true
+	}
+	finished, _ := s.tryList(ctx, target, "default cred", s.Opts.Command, module.Handler, module.DefaultCreds, false, later)
+	return finished
+}
+
+// runVulnChecks runs every vulnerability check the module defines. It returns
+// true when the target is finished.
+//
+// A check whose attempt ends in an error has not been made, and may be the
+// one with the finding. Each such check is made once more when the others are
+// through. What gets no answer then either is kept for the end of the run to
+// name.
+func (s *Scanner) runVulnChecks(ctx context.Context, module *modules.Module, target *modules.Target) bool {
+	type unmade struct {
+		check modules.VulnCheck
+		creds []modules.Credential
+	}
+	var again []unmade
+
 	for _, check := range module.VulnChecks {
 		// A check has its own handler, is reported under its own name, and is
 		// answered by its first hit.
-		if s.tryList(ctx, target, "vuln check "+check.Name, check.Name, check.Handler, check.Creds, true) {
+		unanswered := &retryList{}
+		finished, hit := s.tryList(ctx, target, "vuln check "+check.Name, check.Name, check.Handler, check.Creds, true, unanswered)
+		if finished {
 			return true
 		}
+		if creds := unanswered.take(); len(creds) > 0 && !hit {
+			again = append(again, unmade{check, creds})
+		}
 	}
-	return s.tryList(ctx, target, "default cred", s.Opts.Command, module.Handler, module.DefaultCreds, false)
+
+	for _, check := range again {
+		unanswered := &retryList{}
+		finished, hit := s.tryList(ctx, target, "vuln check "+check.check.Name+", again", check.check.Name, check.check.Handler, check.creds, true, unanswered)
+		if finished {
+			return true
+		}
+		if len(unanswered.take()) > 0 && !hit {
+			s.unanswered.addCheck(target.Addr(), check.check.Name)
+		}
+	}
+	return false
 }
 
 // tryList runs a fixed list of credentials through one handler, reporting hits
 // under command. With firstHitEnds the rest of the list is skipped after a
-// hit. It returns true when the run must not go on to anything else for this
-// target: it was cancelled, or a stop-on-success flag has been satisfied.
-func (s *Scanner) tryList(ctx context.Context, target *modules.Target, what, command string, handler modules.ModuleHandler, creds []modules.Credential, firstHitEnds bool) bool {
+// hit. finished says that the run must not go on to anything else for this
+// target: it was cancelled, or a stop-on-success flag has been satisfied. hit
+// says that a credential of the list was accepted.
+//
+// A credential whose attempt ends in an error goes on later, to be tried
+// again. Not one the module says cannot be put to the service at all: that
+// is an answer, and the module has given its reason on the console. And not
+// one that met a locked account, which is counted as untested there and
+// then.
+func (s *Scanner) tryList(ctx context.Context, target *modules.Target, what, command string, handler modules.ModuleHandler, creds []modules.Credential, firstHitEnds bool, later *retryList) (finished, hit bool) {
 	for i := range creds {
 		if ctx.Err() != nil {
-			return true
+			return true, hit
 		}
 		if s.Opts.GlobalStop && s.globalDone.Load() {
-			return true
+			return true, hit
 		}
 		if s.Opts.StopOnSuccess && targetSucceeded(target) {
-			return true
+			return true, hit
 		}
 
 		cred := creds[i]
@@ -833,19 +1020,32 @@ func (s *Scanner) tryList(ctx context.Context, target *modules.Target, what, com
 
 		ok, err := handler(ctx, s.Opts.ProxyDialer, s.Opts.Timeout, target, &cred)
 		s.logAttempt(command, target, &cred, ok, err)
+		switch {
+		case err == nil:
+		case errors.Is(err, modules.ErrAccountLocked):
+			// Not tested, and not to be tried again while the lock lasts.
+			logger.Debugf("%s: %s:%s not tested on %s: %v", what, cred.Username, cred.Password, target.Addr(), err)
+			s.unanswered.addLocked(target.Addr(), 1)
+		case errors.Is(err, modules.ErrNothingToTest):
+			logger.Debugf("%s: %s:%s cannot be put to %s: %v", what, cred.Username, cred.Password, target.Addr(), err)
+		default:
+			logger.Debugf("%s: no answer for %s:%s on %s: %v", what, cred.Username, cred.Password, target.Addr(), err)
+			later.add(cred)
+		}
 		if !ok {
 			continue
 		}
 
+		hit = true
 		s.report(target, command, cred)
 		if s.Opts.StopOnSuccess || s.Opts.GlobalStop {
-			return true
+			return true, hit
 		}
 		if firstHitEnds {
 			break
 		}
 	}
-	return false
+	return false, hit
 }
 
 // report marks the target solved, queues the hit for output, and trips the
@@ -910,6 +1110,10 @@ func (s *Scanner) ThreadHandler(ctx context.Context, wg *sync.WaitGroup, credent
 		if s.Opts.Retries > 0 && targetRetries(target) >= s.Opts.Retries {
 			break
 		}
+		// and if a module has found the target to have no credential to find
+		if nothingToTest(target) {
+			break
+		}
 
 		// --resume: this pair was already evaluated against this service in an
 		// earlier run, so there is nothing to learn from repeating it.
@@ -918,19 +1122,42 @@ func (s *Scanner) ThreadHandler(ctx context.Context, wg *sync.WaitGroup, credent
 			continue
 		}
 
-		logger.Debugf("trying %s:%s on %s:%d", credential.Username, credential.Password, target.IP, target.Port)
+		_ = s.attempt(ctx, handler, target, credential, true)
+	}
+}
+
+// attempt puts one credential to the target and acts on the answer: the
+// verbose line, the checkpoint, the count of errors, the report of a hit and
+// the delay. It returns the handler's error. counted is false for a
+// credential that is tried again: the pair has been counted once.
+func (s *Scanner) attempt(ctx context.Context, handler modules.ModuleHandler, target *modules.Target, credential *modules.Credential, counted bool) error {
+	logger.Debugf("trying %s:%s on %s:%d", credential.Username, credential.Password, target.IP, target.Port)
+	if counted {
 		s.Attempts.Add(1)
-		isSuccess, err := handler(ctx, s.Opts.ProxyDialer, s.Opts.Timeout, target, credential)
-		s.logAttempt(s.Opts.Command, target, credential, isSuccess, err)
+	}
+	isSuccess, err := handler(ctx, s.Opts.ProxyDialer, s.Opts.Timeout, target, credential)
+	s.logAttempt(s.Opts.Command, target, credential, isSuccess, err)
 
-		if err == nil {
-			// The service answered, so this pair is settled either way and a
-			// resumed run can skip it. Errored attempts are deliberately not
-			// recorded: the credential was never actually tested.
-			s.Opts.State.Record(target.OriginalTarget, s.Opts.Command, credential.Username, credential.Password)
-		}
+	switch {
+	case errors.Is(err, modules.ErrNothingToTest):
+		// Not an attempt without an answer: the answer is that the target has
+		// no credential to find, which the probe's credential did not bring
+		// out. Nothing was tested, and nothing is held against the target.
+		logger.Debugf("%s has nothing to test: %v", target.Addr(), err)
+		target.SetExtra(nothingToTestKey, "yes")
+		return nil
 
-		if err != nil && s.Opts.Retries > 0 {
+	case errors.Is(err, modules.ErrAccountLocked):
+		// Answered, with the answer every password for the account gets
+		// while it is locked. The pair is not tested and not settled, so it
+		// is counted as such and stays out of the checkpoint. The host has
+		// done nothing wrong, and it is not counted against it.
+		logger.Debugf("%s:%s not tested on %s: %v", credential.Username, credential.Password, target.Addr(), err)
+		s.unanswered.addLocked(target.Addr(), 1)
+
+	case err != nil:
+		logger.Debugf("no answer for %s:%s on %s: %v", credential.Username, credential.Password, target.Addr(), err)
+		if s.Opts.Retries > 0 {
 			target.Mutex.Lock()
 			target.Retries++
 			if target.Retries == s.Opts.Retries {
@@ -939,17 +1166,24 @@ func (s *Scanner) ThreadHandler(ctx context.Context, wg *sync.WaitGroup, credent
 			target.Mutex.Unlock()
 		}
 
-		if isSuccess {
-			s.report(target, s.Opts.Command, *credential)
-		}
-
-		// In spray mode --delay is the pause between rounds, applied once by
-		// sprayPause; sleeping it per attempt as well would stretch a round
-		// out by hours.
-		if s.Opts.Delay > 0 && !s.Opts.Spray {
-			time.Sleep(s.Opts.Delay)
-		}
+	default:
+		// The service answered, so this pair is settled either way and a
+		// resumed run can skip it. Errored attempts are deliberately not
+		// recorded: the credential was never actually tested.
+		s.Opts.State.Record(target.OriginalTarget, s.Opts.Command, credential.Username, credential.Password)
 	}
+
+	if isSuccess {
+		s.report(target, s.Opts.Command, *credential)
+	}
+
+	// In spray mode --delay is the pause between rounds, applied once by
+	// sprayPause; sleeping it per attempt as well would stretch a round
+	// out by hours.
+	if s.Opts.Delay > 0 && !s.Opts.Spray {
+		time.Sleep(s.Opts.Delay)
+	}
+	return err
 }
 
 // markSucceeded records that valid credentials were found for the target.

@@ -337,7 +337,7 @@ func (s *Scanner) RunSpray(ctx context.Context, command, targets string) error {
 
 	live := s.probeTargets(ctx, &module, all)
 	if len(live) == 0 {
-		logger.Infof("no targets responded, nothing to spray")
+		logger.Infof("no targets left to spray")
 	}
 
 	// Worth saying out loud: the lockout counter is on the directory, so every
@@ -514,12 +514,29 @@ func (s *Scanner) probeTargets(ctx context.Context, module *modules.Module, all 
 // whether the service answers and whether it speaks TLS. A username that does
 // not exist cannot be locked out, so this costs no budget.
 func (s *Scanner) probeReachable(ctx context.Context, module *modules.Module, target *modules.Target) bool {
-	if _, err := s.answers(ctx, module, target, s.anonymousProbeCredential()); err != nil {
+	valid, err := s.answers(ctx, module, target, s.anonymousProbeCredential())
+	if errors.Is(err, modules.ErrNothingToTest) {
+		// The module has said why on the console. Its checks would say what
+		// kind of open service this is, and a spray makes none.
+		logger.Infof("%s is left out of the spray; a run without --spray makes the module's checks on it", target.Addr())
+		return false
+	}
+	if errors.Is(err, modules.ErrAccountLocked) {
+		// An answer, though an odd one for a principal that was made up.
+		return true
+	}
+	if err != nil {
 		// Report the reason: a module that rejected the probe for a
 		// configuration reason, such as a missing realm, is not the same as an
 		// unreachable host, and "no targets responded" on its own sends people
 		// hunting a firewall.
 		logger.Debugf("%s dropped from the spray: %v", target.Addr(), err)
+		return false
+	}
+	if valid {
+		// It said yes to an account that does not exist, and would say yes to
+		// every pair of the campaign.
+		s.reportAnyCredential(target)
 		return false
 	}
 	return true
@@ -565,12 +582,20 @@ func (s *Scanner) runSprayRound(
 			// An attempt is charged to its account when it is queued. charged
 			// lists them; sent marks the ones a worker went on to make.
 			var (
-				charged []*modules.Credential
-				sent    sync.Map
+				charged    []*modules.Credential
+				sent       sync.Map
+				noAnswer   atomic.Int64
+				wasGivenUp = func() bool { return s.Opts.Retries > 0 && targetRetries(target) >= s.Opts.Retries }
 			)
 			handler := func(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *modules.Target, cred *modules.Credential) (bool, error) {
 				sent.Store(cred, struct{}{})
-				return module.Handler(ctx, dialer, timeout, target, cred)
+				ok, err := module.Handler(ctx, dialer, timeout, target, cred)
+				// What met a locked account is counted where the attempt is
+				// read, and what cannot be asked of the target is no attempt.
+				if err != nil && !errors.Is(err, modules.ErrAccountLocked) && !errors.Is(err, modules.ErrNothingToTest) {
+					noAnswer.Add(1)
+				}
+				return ok, err
 			}
 
 			queued := make(chan struct{})
@@ -622,6 +647,11 @@ func (s *Scanner) runSprayRound(
 					budget.refund(cred.Username)
 				}
 			}
+
+			// A spray tries nothing twice: the attempt may have reached the
+			// server, and a second one would be a second charge on the
+			// account. What got no answer is only counted.
+			s.unanswered.add(target.Addr(), int(noAnswer.Load()), wasGivenUp())
 		}(target)
 	}
 
