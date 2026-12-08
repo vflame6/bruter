@@ -2,6 +2,8 @@ package modules
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net"
 	"time"
 
@@ -16,9 +18,16 @@ func FTPHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout tim
 
 	connString := target.Addr()
 
-	// Wrap dialer to respect ctx cancellation
+	// Wrap dialer to respect ctx cancellation. The library applies its
+	// timeout to connections it opens itself and to none it is handed, so
+	// the deadline for the whole logon is set here.
 	dialFn := func(network, addr string) (net.Conn, error) {
-		return dialer.DialContext(ctx, network, addr)
+		conn, err := dialer.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		_ = conn.SetDeadline(time.Now().Add(timeout))
+		return conn, nil
 	}
 
 	if target.Encryption {
@@ -43,11 +52,23 @@ func FTPHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout tim
 
 	// test authentication
 	err = conn.Login(credential.Username, credential.Password)
-	if err != nil {
+	switch {
+	case err == nil:
+		// connected and authenticated
+		return true, nil
+	case ftpWentUnanswered(err):
+		// The server said nothing to the logon, so it has not refused it.
+		return false, err
+	default:
 		// connected, but not authenticated
 		return false, nil
 	}
+}
 
-	// connected and authenticated
-	return true, nil
+// ftpWentUnanswered reports whether a logon failed for want of an answer: the
+// connection timed out or was closed under it. Any other failure is a reply
+// of the server's.
+func ftpWentUnanswered(err error) bool {
+	var network net.Error
+	return errors.As(err, &network) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }

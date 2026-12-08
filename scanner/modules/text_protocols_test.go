@@ -374,6 +374,55 @@ func TestCiscoHandlersSpeakPlaintextWhateverTheTargetSays(t *testing.T) {
 	}
 }
 
+// What vsftpd says in a logon.
+const (
+	ftpGreeting    = "220 (vsFTPd 3.0.5)\r\n"
+	ftpAsksForPass = "331 Please specify the password.\r\n"
+	ftpLetsIn      = "230 Login successful.\r\n"
+)
+
+func TestFTPHandlerLogsOnAndReadsTheVerdict(t *testing.T) {
+	const (
+		user  = "USER alice\r\n"
+		logon = user + "PASS secret\r\n"
+		quit  = "QUIT\r\n"
+		// What the client library asks a server that has let it in.
+		settingUp = "FEAT\r\nTYPE I\r\nOPTS UTF8 ON\r\n"
+	)
+	features := "211-Features:\r\n EPSV\r\n UTF8\r\n211 End\r\n"
+	binary := "200 Switching to Binary mode.\r\n"
+	utf8 := "200 Always in UTF8 mode.\r\n"
+
+	runTextCases(t, FTPHandler, 0, []textCase{
+		{name: "accepted", server: []string{ftpGreeting, ftpAsksForPass, ftpLetsIn, features, binary, utf8, "221 Goodbye.\r\n" + hangsUp}, want: true, sent: logon + settingUp + quit},
+		{name: "password refused", server: []string{ftpGreeting, ftpAsksForPass, "530 Login incorrect.\r\n", "221 Goodbye.\r\n" + hangsUp}, sent: logon + quit},
+		{name: "user name refused", server: []string{ftpGreeting, "530 Permission denied.\r\n", "221 Goodbye.\r\n" + hangsUp}, sent: user + quit},
+
+		// No answer to the password is no verdict on it.
+		{name: "hung up on after the password", server: []string{ftpGreeting, ftpAsksForPass, hangsUp}, wantErr: "EOF", sent: logon},
+		{name: "hung up on after the user name", server: []string{ftpGreeting, hangsUp}, wantErr: "EOF", sent: user},
+
+		{name: "client turned away", server: []string{"421 There are too many connections from your internet address.\r\n" + hangsUp}, wantErr: "421", sent: ""},
+		{name: "another service on the port", server: []string{"SSH-2.0-OpenSSH_9.6\r\n" + hangsUp}, wantErr: "EOF", sent: ""},
+		{name: "hung up on at once", server: []string{hangsUp}, wantErr: "EOF", sent: ""},
+	})
+}
+
+// TestFTPHandlerGivesUpOnAServerThatGoesQuiet: the timeout bounds the whole
+// logon, and a password the server never answered has not been refused.
+func TestFTPHandlerGivesUpOnAServerThatGoesQuiet(t *testing.T) {
+	target, sent := serveText(t, false, func(p *textPeer) {
+		converse(p, ftpGreeting, ftpAsksForPass)
+		p.hear()
+	})
+
+	ok, err := textAttemptAs(t, FTPHandler, target, "alice", "secret", 100*time.Millisecond)
+	if ok || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("handler returned (%v, %v), want (false, a timeout)", ok, err)
+	}
+	wantSent(t, sent, "USER alice\r\nPASS secret\r\n")
+}
+
 const (
 	newsGreeting    = "200 news.example.test InterNetNews NNRP server INN 2.7.1 ready (posting ok)\r\n"
 	newsNoPosting   = "201 news.example.test InterNetNews NNRP server INN 2.7.1 ready (no posting)\r\n"
