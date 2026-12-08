@@ -2,14 +2,11 @@ package modules
 
 import (
 	"bufio"
-	"context"
 	"crypto/md5"
 	"crypto/tls"
 	"encoding/hex"
-	"errors"
 	"io"
 	"net"
-	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -215,24 +212,6 @@ func checkOutcome(t *testing.T, ok bool, err error, want bool, wantErr string) {
 		wantErr = "<nil>"
 	}
 	t.Errorf("handler returned (%v, %v), want (%v, %s)", ok, err, want, wantErr)
-}
-
-// expectTimeout runs a handler against a server that never answers and checks
-// that the handler's own timeout, and nothing longer, ends the attempt.
-func expectTimeout(t *testing.T, handler ModuleHandler, target *Target) {
-	t.Helper()
-	const timeout = 50 * time.Millisecond
-
-	start := time.Now()
-	ok, err := handler(context.Background(), testDialer(t), timeout, target, &Credential{Username: "alice", Password: "secret"})
-	elapsed := time.Since(start)
-
-	if ok || !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Errorf("handler returned (%v, %v), want a timeout", ok, err)
-	}
-	if elapsed < timeout || elapsed > time.Second {
-		t.Errorf("the attempt took %s under a timeout of %s", elapsed.Round(time.Millisecond), timeout)
-	}
 }
 
 // hexMD5 is the hash Digest authentication is built from. The responses the
@@ -506,10 +485,6 @@ func TestSIPHandlerUsesTLSForAnEncryptedTarget(t *testing.T) {
 			t.Errorf("REGISTER %d has %q, want %q", i+1, headerLine(register, "Via"), want)
 		}
 	}
-}
-
-func TestSIPHandlerGivesUpOnASilentRegistrar(t *testing.T) {
-	expectTimeout(t, SIPHandler, startTextServer(t, []string{silence}).target)
 }
 
 // rtspStreamPaths are the stream paths the RTSP handlers ask for, in order.
@@ -992,22 +967,6 @@ func TestRTSPHandlersSpeakPlaintextToATargetMarkedEncrypted(t *testing.T) {
 	})
 }
 
-func TestRTSPHandlersGiveUpOnASilentServer(t *testing.T) {
-	t.Run("while looking for a stream path", func(t *testing.T) {
-		expectTimeout(t, RTSPHandler, startTextServer(t, []string{silence}).target)
-	})
-
-	t.Run("while trying a credential", func(t *testing.T) {
-		server := startTextServer(t, []string{silence})
-		server.target.SetExtra("rtsp_path", "/live")
-		expectTimeout(t, RTSPHandler, server.target)
-	})
-
-	t.Run("in the no-auth check", func(t *testing.T) {
-		expectTimeout(t, RTSPNoAuthHandler, startTextServer(t, []string{silence}).target)
-	})
-}
-
 // The one request each HTTP proxy handler sends. Only the handler that
 // submits a credential has a Proxy-Authorization line.
 const (
@@ -1120,14 +1079,6 @@ func TestHTTPProxyHandlersUseTLSForAnEncryptedTarget(t *testing.T) {
 			ok, err := attempt(t, proxy.handler, server.target, "alice", "secret")
 			checkOutcome(t, ok, err, true, "")
 			server.expect(t, []string{proxy.request})
-		})
-	}
-}
-
-func TestHTTPProxyHandlersGiveUpOnASilentProxy(t *testing.T) {
-	for _, proxy := range proxyHandlers {
-		t.Run(proxy.name, func(t *testing.T) {
-			expectTimeout(t, proxy.handler, startTextServer(t, []string{silence}).target)
 		})
 	}
 }

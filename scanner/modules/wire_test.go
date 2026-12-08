@@ -77,40 +77,6 @@ func attempt(t *testing.T, handler ModuleHandler, target *Target, username, pass
 	return handler(context.Background(), testDialer(t), 2*time.Second, target, &Credential{Username: username, Password: password})
 }
 
-// withinTimeout runs a handler against a server that never answers and fails
-// the test unless the handler's own timeout ends the attempt with an error.
-// The test itself waits three seconds at most, so a handler without a timeout
-// shows up as a failure and not as a test run that hangs.
-func withinTimeout(t *testing.T, handler ModuleHandler, credential *Credential) {
-	t.Helper()
-
-	release := make(chan struct{})
-	target := startServer(t, func(net.Conn) { <-release })
-	// After the server, so that it runs first: the server's cleanup waits for
-	// its handlers.
-	t.Cleanup(func() { close(release) })
-
-	const timeout = 100 * time.Millisecond
-	type outcome struct {
-		ok  bool
-		err error
-	}
-	done := make(chan outcome, 1)
-	go func() {
-		ok, err := handler(context.Background(), testDialer(t), timeout, target, credential)
-		done <- outcome{ok, err}
-	}()
-
-	select {
-	case got := <-done:
-		if got.ok || got.err == nil {
-			t.Errorf("handler returned (%v, %v) for a server that never answered, want an error", got.ok, got.err)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatalf("handler is still waiting, long after its timeout of %s", timeout)
-	}
-}
-
 // capture is what a scripted server read from the handler.
 type capture struct {
 	mu   sync.Mutex
@@ -770,8 +736,4 @@ func TestTeamSpeakHandlerReadsTheErrorIDOfTheLogin(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestTeamSpeakHandlerGivesUpOnASilentServer(t *testing.T) {
-	withinTimeout(t, TeamSpeakHandler, &Credential{Username: "serveradmin", Password: "secret"})
 }

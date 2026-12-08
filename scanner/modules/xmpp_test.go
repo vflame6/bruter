@@ -190,12 +190,6 @@ func TestXMPPHandlerDoesNotGoAroundTheProxy(t *testing.T) {
 	}
 }
 
-// TestXMPPHandlerGivesUpOnASilentServer: the library has a timeout for the
-// connect only, so the handler keeps its own for the rest.
-func TestXMPPHandlerGivesUpOnASilentServer(t *testing.T) {
-	withinTimeout(t, XMPPHandler, &Credential{Username: "alice", Password: "Autumn2026!"})
-}
-
 // TestXMPPHandlerDoesNotWaitForTheServerToSayGoodbye: the logon is settled
 // when the server has accepted it. A server that is slow to end the stream
 // afterwards must not turn an accepted password into a timeout.

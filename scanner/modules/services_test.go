@@ -717,32 +717,6 @@ func TestAMQPHandlerReadsTheBrokersVerdict(t *testing.T) {
 	}
 }
 
-// TestAMQPHandlerGivesUpOnASilentServer: the timeout has to bound the protocol
-// handshake too, or one host that accepts connections and says nothing stalls
-// a worker for good.
-func TestAMQPHandlerGivesUpOnASilentServer(t *testing.T) {
-	release := make(chan struct{})
-	target := startServer(t, func(conn net.Conn) { <-release })
-	// Registered after the server so that it runs first: the server's own
-	// cleanup waits for this handler to return.
-	t.Cleanup(func() { close(release) })
-
-	done := make(chan error, 1)
-	go func() {
-		_, err := AMQPHandler(context.Background(), testDialer(t), 300*time.Millisecond, target, &Credential{Username: "guest", Password: "guest"})
-		done <- err
-	}()
-
-	select {
-	case err := <-done:
-		if err == nil {
-			t.Error("handler reported no error for a server that never answered")
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("handler is still waiting on a silent server, long after its 300ms timeout")
-	}
-}
-
 // --- ClickHouse ---
 
 // TestClickHouseHandlerUsesTLSWhenTheTargetIsEncrypted looks at the first bytes

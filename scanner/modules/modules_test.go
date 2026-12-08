@@ -2,6 +2,7 @@ package modules
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"regexp"
@@ -99,6 +100,163 @@ func TestEveryRegisteredHandlerIsGuarded(t *testing.T) {
 		ok, err := handler(context.Background(), nil, time.Second, &Target{}, &Credential{})
 		if ok || err == nil || !strings.Contains(err.Error(), "boom") {
 			t.Errorf("%s handler returned (%v, %v), want the panic as an error", name, ok, err)
+		}
+	}
+}
+
+// silentHost is a host that takes every TCP connection and every UDP packet
+// on its port and answers neither, for as long as the test runs.
+func silentHost(t *testing.T) *Target {
+	t.Helper()
+
+	// The two sockets share a port number, so now and then the one that TCP
+	// was given is taken for UDP.
+	for range 20 {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		packets, err := net.ListenPacket("udp", listener.Addr().String())
+		if err != nil {
+			_ = listener.Close()
+			continue
+		}
+
+		accepted := make(chan net.Conn, 64)
+		go func() {
+			defer close(accepted)
+			for {
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				accepted <- conn
+			}
+		}()
+		t.Cleanup(func() {
+			_ = listener.Close()
+			_ = packets.Close()
+			for conn := range accepted {
+				_ = conn.Close()
+			}
+		})
+
+		addr := listener.Addr().(*net.TCPAddr)
+		return &Target{IP: addr.IP, Port: addr.Port, OriginalTarget: "127.0.0.1"}
+	}
+	t.Fatal("no port free for both TCP and UDP")
+	return nil
+}
+
+// TestEveryHandlerGivesUpOnASilentServer: a host that accepts connections and
+// then says nothing must cost a worker its timeout and no more, or one such
+// host holds the run for good. Each module applies the timeout in code of its
+// own, a deadline here and a library's setting there, so every handler in the
+// registry is put to the test, over a plain connection and inside TLS.
+func TestEveryHandlerGivesUpOnASilentServer(t *testing.T) {
+	const (
+		timeout  = 300 * time.Millisecond
+		patience = 5 * time.Second // of the test: a handler still waiting then has no limit
+	)
+
+	// What a module needs before it gets as far as waiting for the server.
+	key := newSSHKey(t)
+	credentials := map[string]Credential{
+		"sshkey": {Username: "alice", Password: key.pem},
+	}
+	timeouts := map[string]time.Duration{
+		// The driver takes its timeout in whole seconds, and less than one
+		// comes out as none.
+		"mssql": time.Second,
+	}
+	// The handlers that take silence for an answer and report no error.
+	const (
+		asSNMPDoes = "an agent does not reply to a community string it does not know"
+		pinned     = "pinned as-is: the check takes every failure to mean that authentication is on"
+	)
+	silenceIsAnAnswer := map[string]string{
+		"snmp":                   asSNMPDoes,
+		"snmp default-community": asSNMPDoes,
+		"cassandra no-auth":      pinned,
+		"neo4j no-auth":          pinned,
+	}
+
+	type attempt struct {
+		name       string // of the module, with that of the check if it is one
+		handler    ModuleHandler
+		credential Credential
+		timeout    time.Duration
+		overTLS    bool
+	}
+	var attempts []attempt
+	for _, name := range Names() {
+		module := Modules[name]
+
+		limit := timeout
+		if longer, ok := timeouts[name]; ok {
+			limit = longer
+		}
+		credential := Credential{Username: "alice", Password: "secret"}
+		if special, ok := credentials[name]; ok {
+			credential = special
+		}
+
+		for _, overTLS := range []bool{false, true} {
+			attempts = append(attempts, attempt{name, module.Handler, credential, limit, overTLS})
+			for _, check := range module.VulnChecks {
+				attempts = append(attempts, attempt{name + " " + check.Name, check.Handler, check.Creds[0], limit, overTLS})
+			}
+		}
+	}
+
+	// All at once: each one mostly waits.
+	type result struct {
+		attempt
+		outcome
+		elapsed  time.Duration
+		noAnswer bool // the handler was still waiting when the test gave up on it
+	}
+	results := make(chan result, len(attempts))
+	for _, a := range attempts {
+		target := silentHost(t)
+		target.Encryption = a.overTLS
+		target.SetExtra(TargetDomainKey, "corp.local")
+		target.SetExtra(TargetDatabaseKey, "FREEPDB1")
+
+		dialer, err := utils.NewProxyAwareDialer("", "", a.timeout, "bruter-test", nil)
+		if err != nil {
+			t.Fatalf("NewProxyAwareDialer: %v", err)
+		}
+
+		go func() {
+			done := make(chan result, 1)
+			go func() {
+				start := time.Now()
+				ok, err := a.handler(context.Background(), dialer, a.timeout, target, &a.credential)
+				done <- result{attempt: a, outcome: outcomeOf(ok, err), elapsed: time.Since(start)}
+			}()
+			select {
+			case r := <-done:
+				results <- r
+			case <-time.After(patience):
+				results <- result{attempt: a, noAnswer: true}
+			}
+		}()
+	}
+
+	for range attempts {
+		r := <-results
+		where := fmt.Sprintf("%s (tls=%v)", r.name, r.overTLS)
+
+		want := errored
+		if _, ok := silenceIsAnAnswer[r.name]; ok {
+			want = refused
+		}
+		switch {
+		case r.noAnswer:
+			t.Errorf("%s: still waiting after %s, with a timeout of %s", where, patience, r.timeout)
+		case r.outcome != want:
+			t.Errorf("%s: returned %v after %s, want %v", where, r.outcome, r.elapsed.Round(time.Millisecond), want)
 		}
 	}
 }

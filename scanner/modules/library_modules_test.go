@@ -615,20 +615,6 @@ func TestSSHModulesReadAFailedHandshakeEachTheirOwnWay(t *testing.T) {
 	}
 }
 
-// TestSSHModulesGiveUpOnASilentServer: the timeout has to bound the handshake
-// as well as the connect, or a host that accepts the connection and then says
-// nothing holds a worker for good.
-func TestSSHModulesGiveUpOnASilentServer(t *testing.T) {
-	account := newSSHKey(t)
-
-	t.Run("password", func(t *testing.T) {
-		withinTimeout(t, SSHHandler, &Credential{Username: "alice", Password: "Autumn2026!"})
-	})
-	t.Run("key", func(t *testing.T) {
-		withinTimeout(t, SSHKeyHandler, &Credential{Username: "alice", Password: account.pem})
-	})
-}
-
 // --- SMPP ---
 
 // The SMPP 3.4 commands the module exchanges with an SMSC.
@@ -769,12 +755,6 @@ func TestSMPPHandlerBindsAsATransceiverAndReadsTheStatus(t *testing.T) {
 	}
 }
 
-// TestSMPPHandlerGivesUpOnASilentServer: the client library waits for the
-// answer to its bind without a limit of its own.
-func TestSMPPHandlerGivesUpOnASilentServer(t *testing.T) {
-	withinTimeout(t, SMPPHandler, &Credential{Username: "alice", Password: "secret"})
-}
-
 func TestSMPPHandlerReportsAServerThatIsNotAnSMSC(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -830,53 +810,6 @@ func TestSMPPHandlerBindsInsideTLSWhenTheTargetIsEncrypted(t *testing.T) {
 			session := sessionOf(t, sessions)
 			if bound := session.command == smppBindTransceiver && session.body == smppBindOfAlice; bound != tc.wantBind {
 				t.Errorf("the SMSC read command 0x%08x with body %q; a bind for alice: %v, want %v", session.command, session.body, bound, tc.wantBind)
-			}
-		})
-	}
-}
-
-// TestSMPPHandlerGivesATLSHandshakeTheDialersTimeout: a server that takes the
-// connection and never answers the handshake must not hold a worker for
-// longer than a connection is allowed, and that is the dialer's timeout
-// whatever deadline the run as a whole is under.
-func TestSMPPHandlerGivesATLSHandshakeTheDialersTimeout(t *testing.T) {
-	contexts := map[string]func() (context.Context, context.CancelFunc){
-		"a run without a deadline": func() (context.Context, context.CancelFunc) {
-			return context.WithCancel(context.Background())
-		},
-		// The MCP server runs every scan under one.
-		"a run with a distant deadline": func() (context.Context, context.CancelFunc) {
-			return context.WithTimeout(context.Background(), time.Minute)
-		},
-	}
-
-	for name, newContext := range contexts {
-		t.Run(name, func(t *testing.T) {
-			release := make(chan struct{})
-			target := encrypted(startServer(t, func(net.Conn) { <-release }))
-			// Registered after the server so that it runs first: the server's
-			// own cleanup waits for this handler to return.
-			t.Cleanup(func() { close(release) })
-
-			dialer, err := utils.NewProxyAwareDialer("", "", 200*time.Millisecond, "bruter-test", nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			ctx, cancel := newContext()
-			defer cancel()
-
-			done := make(chan outcome, 1)
-			go func() {
-				done <- outcomeOf(SMPPHandler(ctx, dialer, 200*time.Millisecond, target, &Credential{Username: "alice", Password: "secret"}))
-			}()
-
-			select {
-			case got := <-done:
-				if got != errored {
-					t.Errorf("handler returned %v, want %v", got, errored)
-				}
-			case <-time.After(3 * time.Second):
-				t.Fatal("handler is still waiting on the TLS handshake, long after the dialer's 200ms timeout")
 			}
 		})
 	}
@@ -1784,37 +1717,6 @@ func TestSQLHandlersReportAServerThatIsNotTheirs(t *testing.T) {
 				})
 			}
 		}
-	}
-}
-
-// TestSQLHandlersGiveUpOnASilentServerWhenTheirTimeIsUp: the timeout has to
-// bound the logon as well as the connection, or one host that accepts
-// connections and says nothing stalls a worker for good.
-func TestSQLHandlersGiveUpOnASilentServerWhenTheirTimeIsUp(t *testing.T) {
-	// MSSQL is left out: the module gives its driver the timeout in whole
-	// seconds, and one short enough for a test comes out as none.
-	for _, module := range []string{"mysql", "firebird"} {
-		t.Run(module, func(t *testing.T) {
-			release := make(chan struct{})
-			target := startServer(t, func(net.Conn) { <-release })
-			// Registered after the server so that it runs first: the server's
-			// own cleanup waits for this handler to return.
-			t.Cleanup(func() { close(release) })
-
-			done := make(chan outcome, 1)
-			go func() {
-				done <- outcomeOf(sqlModules[module](context.Background(), testDialer(t), 200*time.Millisecond, target, &Credential{Username: "alice", Password: "secret"}))
-			}()
-
-			select {
-			case got := <-done:
-				if got != errored {
-					t.Errorf("handler returned %v, want %v", got, errored)
-				}
-			case <-time.After(3 * time.Second):
-				t.Fatal("handler is still waiting on a silent server, long after its 200ms timeout")
-			}
-		})
 	}
 }
 

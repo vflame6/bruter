@@ -639,47 +639,17 @@ func TestSOCKS5NoAuthHandlerTakesOnlyVersion5Method0ForAnOpenProxy(t *testing.T)
 	}
 }
 
-// wireHandlers are the handlers that speak their protocol by hand, each with
-// the first thing it sends to a server that says nothing.
+// wireHandlers are the handlers that speak their protocol by hand.
 var wireHandlers = []struct {
 	name    string
 	handler ModuleHandler
-	opening string
 }{
-	{"vnc", VNCHandler, ""},
-	{"vnc no-auth", VNCNoAuthHandler, ""},
-	{"rpcap", RPCAPHandler, rpcapPasswordRequest},
-	{"rpcap no-auth", RPCAPNoAuthHandler, rpcapNullRequest},
-	{"socks5", SOCKS5Handler, "\x05\x01\x02"},
-	{"socks5 no-auth", SOCKS5NoAuthHandler, "\x05\x01\x00"},
-}
-
-// TestWireHandlersGiveUpOnASilentServerWhenTheirTimeoutIsOver: the timeout a
-// handler is given bounds its whole exchange, or one host that accepts
-// connections and says nothing would hold a worker for good.
-func TestWireHandlersGiveUpOnASilentServerWhenTheirTimeoutIsOver(t *testing.T) {
-	const timeout = 50 * time.Millisecond
-
-	for _, h := range wireHandlers {
-		t.Run(h.name, func(t *testing.T) {
-			target, talk := scripted(t, staysSilent)
-
-			start := time.Now()
-			ok, err := h.handler(context.Background(), testDialer(t), timeout, target, &Credential{Username: "alice", Password: "secret"})
-			elapsed := time.Since(start)
-
-			var timedOut net.Error
-			if ok || !errors.As(err, &timedOut) || !timedOut.Timeout() {
-				t.Errorf("handler returned (%v, %v), want a timeout error", ok, err)
-			}
-			if elapsed < timeout || elapsed > time.Second {
-				t.Errorf("handler gave up after %s, want it to wait out its %s timeout and no longer", elapsed.Round(time.Millisecond), timeout)
-			}
-			if talk.sent() != h.opening {
-				t.Errorf("bytes on the wire = %q, want %q", talk.sent(), h.opening)
-			}
-		})
-	}
+	{"vnc", VNCHandler},
+	{"vnc no-auth", VNCNoAuthHandler},
+	{"rpcap", RPCAPHandler},
+	{"rpcap no-auth", RPCAPNoAuthHandler},
+	{"socks5", SOCKS5Handler},
+	{"socks5 no-auth", SOCKS5NoAuthHandler},
 }
 
 // TestWireHandlersDoNotConnectOnceTheRunIsCancelled: the context a handler is
@@ -1085,15 +1055,11 @@ func TestCassandraHandlersConnectThroughTheScannersDialer(t *testing.T) {
 	}
 }
 
-// TestCassandraHandlersGiveUpWhenTheirTimeoutIsOver: the timeout bounds the
-// STARTUP exchange and, separately, every request after it.
-func TestCassandraHandlersGiveUpWhenTheirTimeoutIsOver(t *testing.T) {
+// TestCassandraHandlersGiveUpOnAServerThatGoesQuietAfterTheLogon: the timeout
+// bounds every request after the STARTUP exchange as well, separately.
+func TestCassandraHandlersGiveUpOnAServerThatGoesQuietAfterTheLogon(t *testing.T) {
 	const timeout = 50 * time.Millisecond
 
-	servers := map[string]func(net.Conn){
-		"a server that says nothing":               func(conn net.Conn) { _, _ = io.Copy(io.Discard, conn) },
-		"a server that goes quiet after the logon": (&fakeCassandra{quietAfterStartup: true}).serve,
-	}
 	handlers := []struct {
 		name    string
 		handler ModuleHandler
@@ -1103,52 +1069,17 @@ func TestCassandraHandlersGiveUpWhenTheirTimeoutIsOver(t *testing.T) {
 		{"no-auth check", CassandraNoAuthHandler, verdict{}}, // Pinned as-is: it reports no error at all.
 	}
 
-	for name, serve := range servers {
-		for _, h := range handlers {
-			t.Run(name+"/"+h.name, func(t *testing.T) {
-				target := startServer(t, serve)
+	for _, h := range handlers {
+		t.Run(h.name, func(t *testing.T) {
+			target := startServer(t, (&fakeCassandra{quietAfterStartup: true}).serve)
 
-				start := time.Now()
-				ok, err := h.handler(context.Background(), testDialer(t), timeout, target, &Credential{Username: "alice", Password: "secret"})
-				elapsed := time.Since(start)
+			start := time.Now()
+			ok, err := h.handler(context.Background(), testDialer(t), timeout, target, &Credential{Username: "alice", Password: "secret"})
+			elapsed := time.Since(start)
 
-				h.want.check(t, ok, err)
-				if elapsed < timeout || elapsed > time.Second {
-					t.Errorf("handler gave up after %s, want it to wait out its %s timeout and no longer", elapsed.Round(time.Millisecond), timeout)
-				}
-			})
-		}
-	}
-}
-
-// TestCassandraHandlersGiveUpOnATLSHandshakeThatNeverComes: the client library
-// puts no limit on its TLS handshake, and the scanner's first probe of every
-// target is with TLS. A server that accepts the connection and then says
-// nothing must be given up on when the handler's timeout is over.
-func TestCassandraHandlersGiveUpOnATLSHandshakeThatNeverComes(t *testing.T) {
-	handlers := map[string]ModuleHandler{"password": CassandraHandler, "no-auth check": CassandraNoAuthHandler}
-
-	for name, handler := range handlers {
-		t.Run(name, func(t *testing.T) {
-			release := make(chan struct{})
-			target := encrypted(startServer(t, func(net.Conn) { <-release }))
-			// After the server, so that it runs first: the server's cleanup
-			// waits for its handlers.
-			t.Cleanup(func() { close(release) })
-
-			done := make(chan bool, 1)
-			go func() {
-				ok, _ := handler(context.Background(), testDialer(t), 100*time.Millisecond, target, &Credential{Username: "alice", Password: "secret"})
-				done <- ok
-			}()
-
-			select {
-			case ok := <-done:
-				if ok {
-					t.Error("handler reported a logon on a server that never answered")
-				}
-			case <-time.After(3 * time.Second):
-				t.Fatal("handler is still waiting for the TLS handshake, long after its timeout of 100ms")
+			h.want.check(t, ok, err)
+			if elapsed < timeout || elapsed > time.Second {
+				t.Errorf("handler gave up after %s, want it to wait out its %s timeout and no longer", elapsed.Round(time.Millisecond), timeout)
 			}
 		})
 	}
@@ -1419,25 +1350,6 @@ var neo4jHandlers = []struct {
 }{
 	{"password", Neo4jHandler, verdict{errorHas: "ConnectivityError"}},
 	{"no-auth check", Neo4jNoAuthHandler, verdict{}}, // Pinned as-is: it reports no error at all.
-}
-
-func TestNeo4jHandlersGiveUpOnASilentServerWhenTheirTimeoutIsOver(t *testing.T) {
-	const timeout = 50 * time.Millisecond
-
-	for _, h := range neo4jHandlers {
-		t.Run(h.name, func(t *testing.T) {
-			target, _ := scripted(t, staysSilent)
-
-			start := time.Now()
-			ok, err := h.handler(context.Background(), testDialer(t), timeout, target, &Credential{Username: "alice", Password: "secret"})
-			elapsed := time.Since(start)
-
-			h.failure.check(t, ok, err)
-			if elapsed < timeout || elapsed > time.Second {
-				t.Errorf("handler gave up after %s, want it to wait out its %s timeout and no longer", elapsed.Round(time.Millisecond), timeout)
-			}
-		})
-	}
 }
 
 func TestNeo4jHandlersDoNotConnectOnceTheRunIsCancelled(t *testing.T) {

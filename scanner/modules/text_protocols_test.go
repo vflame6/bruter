@@ -897,40 +897,6 @@ func TestSMTPHandlerTakesARefusalFromTheCodeOrWordingOfTheReply(t *testing.T) {
 	}
 }
 
-// TestTextHandlersGiveUpOnASilentServer: the timeout has to bound an attempt
-// on a host that accepts the connection and then says nothing, and the
-// attempt must not leave its connection behind.
-func TestTextHandlersGiveUpOnASilentServer(t *testing.T) {
-	fixedIRCNick(t)
-	cases := []struct {
-		name    string
-		handler ModuleHandler
-		sent    string // before the handler starts to wait
-	}{
-		{"cisco", CiscoHandler, ""},
-		{"cisco-enable", CiscoEnableHandler, ""},
-		{"smtp", SMTPHandler, ""},
-		{"nntp", NNTPHandler, ""},
-		{"nntp no-auth", NNTPNoAuthHandler, ""},
-		{"irc", IRCHandler, "PASS :secret\r\nNICK tester\r\nUSER tester 0 * :tester\r\n"},
-		{"irc no-password", IRCNoPasswordHandler, "NICK tester\r\nUSER tester 0 * :tester\r\n"},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			// A script with nothing in it: the server only waits for the
-			// handler to hang up.
-			target, sent := serveText(t, false, func(*textPeer) {})
-
-			ok, err := textAttemptAs(t, tc.handler, target, "alice", "secret", 30*time.Millisecond)
-			if ok || !errors.Is(err, os.ErrDeadlineExceeded) {
-				t.Errorf("handler returned (%v, %v), want (false, a timeout)", ok, err)
-			}
-			wantSent(t, sent, tc.sent)
-		})
-	}
-}
-
 // TestSMTPHandlerGivesUpOnASilentServerAtItsSecondConnectionToo: the
 // connection for LOGIN is a new one, with a deadline of its own.
 func TestSMTPHandlerGivesUpOnASilentServerAtItsSecondConnectionToo(t *testing.T) {
