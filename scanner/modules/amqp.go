@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -57,16 +58,30 @@ func AMQPHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout ti
 			// logon as bad credentials, a timeout included. A broker that did
 			// not answer has not judged the password.
 			return false, fmt.Errorf("amqp: no answer from the broker within %s: %w", timeout, err)
+		case errors.Is(err, amqp.ErrSASL):
+			// The broker offers no way of logging on that this client has:
+			// nothing was put to it.
+			return false, err
 		case errors.As(err, &refusal) && refusal.Code == amqp.AccessRefused:
 			// failed authentication: the broker said so, or hung up on the
 			// logon, which is how brokers refused before they said so
 			return false, nil
 		case errors.As(err, &refusal) && refusal.Server && refusal.Code == amqp.NotAllowed:
-			// The broker turns to the virtual host only after the logon has
-			// passed. Being refused there means the account has no permission
-			// on "/", or has reached a connection limit: the password is right.
-			logger.Successf("%s: %s password is correct, but the broker would not open the default virtual host (%s)", target.Addr(), credential.Username, refusal.Reason)
-			return true, nil
+			reason := strings.ToLower(refusal.Reason)
+			switch {
+			case strings.Contains(reason, "vhost"):
+				// RabbitMQ turns to the virtual host only after the logon has
+				// passed. Being refused there means the account has no
+				// permission on "/", or has reached a connection limit: the
+				// password is right.
+				logger.Successf("%s: %s password is correct, but the broker would not open the default virtual host (%s)", target.Addr(), credential.Username, refusal.Reason)
+				return true, nil
+			case strings.Contains(reason, "authentication failed"):
+				// Apache Qpid refuses a logon with this same code.
+				return false, nil
+			}
+			// The code alone does not say at which step the broker stopped.
+			return false, err
 		default:
 			// failed connection
 			return false, err

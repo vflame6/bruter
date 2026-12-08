@@ -109,6 +109,13 @@ func (p *ProxyAwareDialer) Dial(network, addr string) (net.Conn, error) {
 }
 
 func (p *ProxyAwareDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	// A direct connection has the dialer's timeout built in. Through a proxy
+	// that covers reaching the proxy only, and its answer about the target
+	// would be waited for as long as the context allows, which may be for
+	// good. The timeout is for the whole of it.
+	ctx, cancel := context.WithTimeout(ctx, p.timeout)
+	defer cancel()
+
 	if cd, ok := p.dialer.(proxy.ContextDialer); ok {
 		return cd.DialContext(ctx, network, addr)
 	}

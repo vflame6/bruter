@@ -32,7 +32,14 @@ func SMPPHandler(ctx context.Context, d *utils.ProxyAwareDialer, timeout time.Du
 	// TLS for SMPP wraps the whole session, so the target's flag settles how
 	// to dial.
 	dialer := func(smsc string) (net.Conn, error) {
-		return d.DialAutoContext(ctx, "tcp", smsc, target.Encryption)
+		conn, err := d.DialAutoContext(ctx, "tcp", smsc, target.Encryption)
+		if err != nil {
+			return nil, err
+		}
+		// The library waits for the answer to its bind without a limit; the
+		// timeouts in the settings below only apply once the session is up.
+		_ = conn.SetDeadline(time.Now().Add(timeout))
+		return conn, nil
 	}
 
 	// Session settings - minimal for connection check

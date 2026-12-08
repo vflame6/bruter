@@ -275,3 +275,47 @@ func TestDialTLSContextKeepsTheDialersTimeoutUnderALongerDeadline(t *testing.T) 
 		t.Fatal("the handshake is still waiting, long after the dialer's timeout of 100ms")
 	}
 }
+
+// TestDialContextGivesAProxyTheDialersTimeout: the connection to the proxy is
+// bounded by the dialer's timeout, and so has to be the wait for the proxy's
+// answer about the target. A proxy that accepts and then says nothing must
+// not hold an attempt for good.
+func TestDialContextGivesAProxyTheDialersTimeout(t *testing.T) {
+	proxyListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = proxyListener.Close() })
+	go func() {
+		for {
+			conn, err := proxyListener.Accept()
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { _ = conn.Close() }) // accepted, and then silence
+		}
+	}()
+
+	d, err := NewProxyAwareDialer(proxyListener.Addr().String(), "", 100*time.Millisecond, "TestUA", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		conn, err := d.DialContext(context.Background(), "tcp", "192.0.2.1:80")
+		if err == nil {
+			_ = conn.Close()
+		}
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("the dial through a silent proxy succeeded")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the dial is still waiting for the proxy, long after the dialer's timeout of 100ms")
+	}
+}

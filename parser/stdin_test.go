@@ -200,4 +200,13 @@ func TestSvnserveIsNotRoutedToTheWebDAVModule(t *testing.T) {
 	if len(targets) != 0 {
 		t.Errorf("port 3690 was routed to %+v", targets)
 	}
+
+	// Tools that report in JSON name the service the same way.
+	targets, err = ParseStdin(strings.NewReader(`{"ip":"192.0.2.7","port":3690,"service":"svn"}` + "\n"))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(targets) != 0 {
+		t.Errorf("the service \"svn\" on port 3690 was routed to %+v", targets)
+	}
 }

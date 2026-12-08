@@ -134,6 +134,9 @@ type fakeSSH struct {
 
 	// The ways of logging on this server does not offer at all.
 	noPasswords, noKeys bool
+	// maxAuthTries, when set, is the number of failed logons after which the
+	// server disconnects (sshd's MaxAuthTries).
+	maxAuthTries int
 	// acceptPassword, when set, decides in place of the account's password.
 	acceptPassword func(user, password string) bool
 	// algorithms, where set, are all the server knows of their kind.
@@ -176,7 +179,7 @@ func (f *fakeSSH) serve(raw net.Conn) {
 	f.connections++
 	f.mu.Unlock()
 
-	config := &ssh.ServerConfig{Config: f.algorithms}
+	config := &ssh.ServerConfig{Config: f.algorithms, MaxAuthTries: f.maxAuthTries}
 	config.AddHostKey(f.hostKey)
 	if !f.noPasswords {
 		config.PasswordCallback = func(conn ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
@@ -557,8 +560,17 @@ func TestSSHModulesReadAFailedHandshakeEachTheirOwnWay(t *testing.T) {
 			password: errored, key: refused, announced: true,
 		},
 		{
+			// sshd with MaxAuthTries 1: it answers the one wrong password it
+			// allows by disconnecting, and that is its verdict on the password.
+			name: "a server that allows one failed logon and then disconnects",
+			server: sshServer(func(f *fakeSSH) {
+				f.noKeys, f.maxAuthTries, f.acceptPassword = true, 1, func(string, string) bool { return false }
+			}),
+			password: refused, key: refused,
+		},
+		{
 			name:     "a server that disconnects for another reason",
-			server:   scripted(sshDisconnects(2, "Too many authentication failures")),
+			server:   scripted(sshDisconnects(11, "The server is shutting down")),
 			password: errored, key: errored,
 		},
 		{
@@ -756,6 +768,12 @@ func TestSMPPHandlerBindsAsATransceiverAndReadsTheStatus(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSMPPHandlerGivesUpOnASilentServer: the client library waits for the
+// answer to its bind without a limit of its own.
+func TestSMPPHandlerGivesUpOnASilentServer(t *testing.T) {
+	withinTimeout(t, SMPPHandler, &Credential{Username: "alice", Password: "secret"})
 }
 
 func TestSMPPHandlerReportsAServerThatIsNotAnSMSC(t *testing.T) {
@@ -1987,5 +2005,23 @@ func TestHandlersWhoseDriverDialsOnItsOwnDoNotGoAroundTheProxy(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestADeclinedModuleSaysSoOnTheConsole: a handler's error reaches the console
+// in debug mode only, and a run that found nothing would read as "nothing to
+// find". The reason a module cannot run at all is printed, once.
+func TestADeclinedModuleSaysSoOnTheConsole(t *testing.T) {
+	warned.Clear()
+	log := captureLog(t)
+	target := startServer(t, closesAtOnce)
+
+	for range 3 {
+		_, _ = FirebirdHandler(context.Background(), behindADeadProxy(t), time.Second, target, &Credential{Username: "alice", Password: "secret"})
+	}
+
+	const notice = "firebird: the client library connects on its own, so the module cannot be used with --proxy or --iface"
+	if got := strings.Count(log.String(), notice); got != 1 {
+		t.Errorf("the console holds the notice %d time(s), want once: %q", got, log)
 	}
 }

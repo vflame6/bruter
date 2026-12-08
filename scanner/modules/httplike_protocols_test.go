@@ -328,7 +328,9 @@ func TestSIPHandlerReadsTheRegistrarsVerdict(t *testing.T) {
 		registers int // REGISTERs the exchange takes
 	}{
 		// The first REGISTER carries no credential.
-		{"no authentication asked for", []string{accepted}, true, "", 1},
+		// A registrar that takes the registration without asking for a
+		// credential would take it with any: there is none to find.
+		{"no authentication asked for", []string{accepted}, false, "sip: the registrar asks for no credential, so there is none to find", 1},
 		{"forbidden before any challenge", []string{messageHead("SIP/2.0 403 Forbidden", "Content-Length: 0")}, false, "", 1},
 		{"no such user", []string{messageHead("SIP/2.0 404 Not Found", "Content-Length: 0")}, false, "", 1},
 		{"refused without a challenge", []string{messageHead("SIP/2.0 401 Unauthorized", "Content-Length: 0")}, false, noChallenge, 1},
@@ -340,7 +342,7 @@ func TestSIPHandlerReadsTheRegistrarsVerdict(t *testing.T) {
 		{"hung up on", nil, false, "EOF", 1},
 		// 200, 403 and 404 settle the attempt at the status line; a challenge
 		// counts only once its headers have ended.
-		{"accepted and cut off after the status line", []string{"SIP/2.0 200 OK\r\n"}, true, "", 1},
+		{"no authentication asked for, cut off after the status line", []string{"SIP/2.0 200 OK\r\n"}, false, "sip: the registrar asks for no credential, so there is none to find", 1},
 		{"forbidden and cut off after the status line", []string{"SIP/2.0 403 Forbidden\r\n"}, false, "", 1},
 		{"no such user and cut off after the status line", []string{"SIP/2.0 404 Not Found\r\n"}, false, "", 1},
 		{"cut off inside the challenge", []string{"SIP/2.0 401 Unauthorized\r\n" + asteriskChallenge + "\r\n"}, false, "EOF", 1},
@@ -624,7 +626,7 @@ func TestRTSPHandlerRemembersTheStreamPathOnTheTarget(t *testing.T) {
 	})
 }
 
-func TestRTSPHandlerSettlesOnTheFirstPathThatAnswers200Or401(t *testing.T) {
+func TestRTSPHandlerSettlesOnTheFirstPathThatAsksForACredential(t *testing.T) {
 	notFound := rtspReply("404 Not Found")
 	challenge := rtspReply("401 Unauthorized", cameraChallenge)
 
@@ -635,7 +637,6 @@ func TestRTSPHandlerSettlesOnTheFirstPathThatAnswers200Or401(t *testing.T) {
 		wantPath string   // "" when no path is settled on
 		wantErr  string
 	}{
-		{"open to anyone", []string{rtspReply("200 OK")}, 1, "/", ""},
 		{"asks for a credential", []string{challenge}, 1, "/", ""},
 		{"400 moves on to the next path", []string{rtspReply("400 Bad Request"), challenge}, 2, "/stream", ""},
 		{"404 moves on to the next path", []string{notFound, challenge}, 2, "/stream", ""},
@@ -882,6 +883,44 @@ func TestRTSPNoAuthHandlerAsksForEachKnownPathWithoutACredential(t *testing.T) {
 		server.expect(t, probeRequests(server.target.Addr(), 1))
 		if path, _ := server.target.GetExtra("rtsp_path"); path != "/custom/feed" {
 			t.Errorf("stream path kept on the target = %q, want it left at %q", path, "/custom/feed")
+		}
+	})
+}
+
+// TestRTSPHandlerDoesNotTakeAnOpenStreamForACredential: a stream that is
+// described to a client without a credential is described to one with any.
+// Every pair of a wordlist would come back as valid, so a credential is only
+// tried on a path that asks for one.
+func TestRTSPHandlerDoesNotTakeAnOpenStreamForACredential(t *testing.T) {
+	open := rtspReply("200 OK", "Content-Type: application/sdp", "Content-Length: 0")
+	const wantErr = "rtsp: every stream path that answers is served without a credential, so there is none to find; --vulns reports a server like this"
+
+	t.Run("every path is open", func(t *testing.T) {
+		server := startTextServer(t, []string{open, open, open, open, open, open, open})
+		addr := server.target.Addr()
+
+		ok, err := attempt(t, RTSPHandler, server.target, "alice", "secret")
+		checkOutcome(t, ok, err, false, wantErr)
+		// Known from then on: the paths are not walked again.
+		ok, err = attempt(t, RTSPHandler, server.target, "bob", "hunter2")
+		checkOutcome(t, ok, err, false, wantErr)
+
+		server.expect(t, probeRequests(addr, 7))
+	})
+
+	t.Run("an open path, and a later one that asks for a credential", func(t *testing.T) {
+		server := startTextServer(t,
+			[]string{open, rtspReply("401 Unauthorized", cameraChallenge)},
+			[]string{rtspReply("200 OK")},
+		)
+		addr := server.target.Addr()
+
+		ok, err := attempt(t, RTSPHandler, server.target, "alice", "secret")
+		checkOutcome(t, ok, err, true, "")
+
+		server.expect(t, probeRequests(addr, 2), []string{describeRequest(addr, "/stream", 1, "Basic YWxpY2U6c2VjcmV0")})
+		if path, _ := server.target.GetExtra("rtsp_path"); path != "/stream" {
+			t.Errorf("stream path kept on the target = %q, want %q", path, "/stream")
 		}
 	})
 }

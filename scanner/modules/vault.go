@@ -35,7 +35,7 @@ func VaultHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout t
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := dialer.HTTPClient.Do(req)
+	resp, err := targetClient(dialer, nil).Do(req)
 	if err != nil {
 		// connection error
 		return false, err
@@ -70,7 +70,7 @@ func VaultNoAuthHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, tim
 		return false, err
 	}
 
-	resp, err := dialer.HTTPClient.Do(req)
+	resp, err := targetClient(dialer, nil).Do(req)
 	if err != nil {
 		return false, err
 	}

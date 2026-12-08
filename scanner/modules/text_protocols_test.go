@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/vflame6/bruter/utils"
 )
 
 // Wire-level tests for the handlers that speak a line-based text protocol:
@@ -446,7 +448,7 @@ func TestIRCHandlerRegistersWithThePasswordAndReadsTheVerdict(t *testing.T) {
 	// own, and the credential's user name is not sent.
 	const registration = "PASS :secret\r\nNICK tester\r\nUSER tester 0 * :tester\r\n"
 
-	runTextCases(t, IRCHandler, 3, []textCase{
+	runTextCases(t, ircKnownToAskForItsPassword, 3, []textCase{
 		{name: "welcomed", server: []string{ircNotice + ircWelcome}, want: true, sent: registration},
 		{name: "password mismatch", server: []string{ircNotice + ":irc.example.test 464 tester :Password incorrect\r\nERROR :Closing Link: 127.0.0.1 (Bad Password)\r\n" + hangsUp}, sent: registration},
 		// Some servers hold the registration until a PING has been answered.
@@ -465,6 +467,70 @@ func TestIRCHandlerRegistersWithThePasswordAndReadsTheVerdict(t *testing.T) {
 	})
 }
 
+// ircKnownToAskForItsPassword is IRCHandler on a target that has been found to
+// want a password before, so that the exchange is the one registration and
+// nothing else.
+func ircKnownToAskForItsPassword(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
+	target.SetExtra(ircPasswordKey, ircPasswordRequired)
+	return IRCHandler(ctx, dialer, timeout, target, credential)
+}
+
+// ircServer is a server whose password is "secret", or which has none when
+// open is set. It answers a registration and hangs up.
+func ircServer(open bool) func(p *textPeer) {
+	return func(p *textPeer) {
+		first := p.hear()
+		lines := 2 // NICK and USER
+		if strings.HasPrefix(first, "PASS ") {
+			lines = 3
+		}
+		for range lines - 1 {
+			p.hear()
+		}
+		if open || first == "PASS :secret\r\n" {
+			p.say(ircWelcome + hangsUp)
+			return
+		}
+		p.say(":irc.example.test 464 tester :Password incorrect\r\n" + hangsUp)
+	}
+}
+
+// TestIRCHandlerDoesNotTakeAnOpenServerForAPassword: a server with no password
+// welcomes whatever PASS it is sent. Every word of a wordlist would come back
+// as its password, so a welcome only counts once the server has been seen to
+// turn away a client that sends none.
+func TestIRCHandlerDoesNotTakeAnOpenServerForAPassword(t *testing.T) {
+	fixedIRCNick(t)
+	const (
+		withPassword    = "PASS :secret\r\nNICK tester\r\nUSER tester 0 * :tester\r\n"
+		withoutPassword = "NICK tester\r\nUSER tester 0 * :tester\r\n"
+	)
+
+	t.Run("a server with no password", func(t *testing.T) {
+		target, sent := serveText(t, false, ircServer(true))
+
+		ok, err := textAttempt(t, IRCHandler, target)
+		wantVerdict(t, ok, err, false, "asks for no password")
+		// Once known, it is not asked again.
+		ok, err = textAttempt(t, IRCHandler, target)
+		wantVerdict(t, ok, err, false, "asks for no password")
+
+		wantSent(t, sent, withPassword, withoutPassword)
+	})
+
+	t.Run("a server with a password", func(t *testing.T) {
+		target, sent := serveText(t, false, ircServer(false))
+
+		ok, err := textAttempt(t, IRCHandler, target)
+		wantVerdict(t, ok, err, true, "")
+		// The second logon needs no second look.
+		ok, err = textAttempt(t, IRCHandler, target)
+		wantVerdict(t, ok, err, true, "")
+
+		wantSent(t, sent, withPassword, withoutPassword, withPassword)
+	})
+}
+
 // TestIRCHandlerSendsThePasswordAsItIs: the registration is put together from
 // the password, which may hold anything a format string would trip on, and
 // spaces: it goes out as a last parameter, behind a colon, which is the one
@@ -478,7 +544,7 @@ func TestIRCHandlerSendsThePasswordAsItIs(t *testing.T) {
 		p.say(ircWelcome)
 	})
 
-	ok, err := textAttemptAs(t, IRCHandler, target, "al%sice", "two words, 100%d%%", textTimeout)
+	ok, err := textAttemptAs(t, ircKnownToAskForItsPassword, target, "al%sice", "two words, 100%d%%", textTimeout)
 	wantVerdict(t, ok, err, true, "")
 	wantSent(t, sent, "PASS :two words, 100%d%%\r\nNICK tester\r\nUSER tester 0 * :tester\r\n")
 }
@@ -530,7 +596,7 @@ func TestNNTPAndIRCHandlersSpeakTLSToAnEncryptedTarget(t *testing.T) {
 	}{
 		{"nntp", NNTPHandler, 0, []string{newsGreeting, newsAsksForPass, "281 Authentication succeeded\r\n"}, "AUTHINFO USER alice\r\nAUTHINFO PASS secret\r\n"},
 		{"nntp no-auth", NNTPNoAuthHandler, 0, []string{newsGreeting, "215 Newsgroups follow\r\n.\r\n"}, "LIST\r\n"},
-		{"irc", IRCHandler, 3, []string{ircWelcome}, "PASS :secret\r\nNICK tester\r\nUSER tester 0 * :tester\r\n"},
+		{"irc", ircKnownToAskForItsPassword, 3, []string{ircWelcome}, "PASS :secret\r\nNICK tester\r\nUSER tester 0 * :tester\r\n"},
 		{"irc no-password", IRCNoPasswordHandler, 2, []string{ircWelcome}, "NICK tester\r\nUSER tester 0 * :tester\r\n"},
 	}
 

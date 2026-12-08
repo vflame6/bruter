@@ -596,7 +596,11 @@ func fakeAMQP(t *testing.T, behaviour string) *Target {
 			return
 		}
 		start := []byte{0, 9, 0, 0, 0, 0} // version 0-9, empty server properties
-		start = append(start, amqpLongString("PLAIN AMQPLAIN")...)
+		mechanisms := "PLAIN AMQPLAIN"
+		if behaviour == "offers no way to log on that the client has" {
+			mechanisms = "EXTERNAL"
+		}
+		start = append(start, amqpLongString(mechanisms)...)
 		start = append(start, amqpLongString("en_US")...)
 		_, _ = conn.Write(amqpMethod(10, 10, start))
 		if class, method, err := readAMQPMethod(conn); err != nil || class != 10 || method != 11 { // start-ok: the logon
@@ -618,6 +622,14 @@ func fakeAMQP(t *testing.T, behaviour string) *Target {
 			return
 		case "is shutting down":
 			closeWith(320, "CONNECTION_FORCED - broker forced connection closure with reason 'shutdown'")
+			return
+		case "refuses the logon the way Qpid does":
+			// Apache Qpid Broker-J answers a bad password with the same code
+			// RabbitMQ keeps for the virtual host.
+			closeWith(530, "Authentication failed")
+			return
+		case "answers the logon with a 530 of another kind":
+			closeWith(530, "NOT_ALLOWED - connection refused by policy")
 			return
 		case "goes quiet after the logon":
 			<-release
@@ -666,6 +678,12 @@ func TestAMQPHandlerReadsTheBrokersVerdict(t *testing.T) {
 		// Any other reason to close the connection says nothing about the
 		// password, either way.
 		{"is shutting down", false, true},
+		// The code alone does not say that the password passed: it has to be
+		// the virtual host that was refused.
+		{"refuses the logon the way Qpid does", false, false},
+		{"answers the logon with a 530 of another kind", false, true},
+		// The client library's own refusal to start, not a broker's verdict.
+		{"offers no way to log on that the client has", false, true},
 		// A broker that says nothing has not judged the password.
 		{"goes quiet after the logon", false, true},
 		// The logon is settled at open-ok; a broker that then ignores the

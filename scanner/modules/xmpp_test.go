@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,6 +19,11 @@ import (
 // for its one account, and resource binding.
 type fakeXMPP struct {
 	mechanisms []string // offered, in this order
+	// lingers, when set, is a server that leaves the stream open after the
+	// client has said goodbye, until the channel is closed.
+	lingers chan struct{}
+
+	connections atomic.Int32
 
 	mu    sync.Mutex
 	auths []string // "MECHANISM payload" of every <auth/> received, one list entry per connection
@@ -49,6 +55,7 @@ func readUntil(reader *bufio.Reader, marker string) (string, bool) {
 }
 
 func (f *fakeXMPP) serve(conn net.Conn) {
+	f.connections.Add(1)
 	const streamHeader = "<?xml version='1.0'?><stream:stream xmlns='jabber:client' " +
 		"xmlns:stream='http://etherx.jabber.org/streams' id='1' from='127.0.0.1' version='1.0'>"
 	reader := bufio.NewReader(conn)
@@ -63,7 +70,11 @@ func (f *fakeXMPP) serve(conn net.Conn) {
 	}
 	say(streamHeader + offer + "</mechanisms></stream:features>")
 
+	// A client that finds nothing it can use among the mechanisms says no
+	// more, and the library leaves such a connection open.
+	_ = conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
 	request, ok := readUntil(reader, "</auth>")
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	auth := xmppAuth.FindStringSubmatch(request)
 	if !ok || auth == nil {
 		return
@@ -93,6 +104,9 @@ func (f *fakeXMPP) serve(conn net.Conn) {
 	}
 	say("<iq type='result' id='" + iq[1] + "'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'><jid>alice@127.0.0.1/bruter</jid></bind></iq>")
 	_, _ = readUntil(reader, "</stream:stream>")
+	if f.lingers != nil {
+		<-f.lingers
+	}
 }
 
 func plainLogon(user, password string) string {
@@ -147,6 +161,14 @@ func TestXMPPHandlerFallsBackWhenPLAINIsNotOffered(t *testing.T) {
 	if len(got) != 1 || !strings.HasPrefix(got[0], "SCRAM-SHA-1 ") {
 		t.Errorf("the server was sent %q, want one SCRAM-SHA-1 logon", got)
 	}
+
+	// The connection that asked for PLAIN in vain is one the library does not
+	// close. It is made once per target: what the server offers is remembered.
+	before := server.connections.Load()
+	_, _ = attempt(t, XMPPHandler, target, "alice", "Winter2026!")
+	if made := server.connections.Load() - before; made != 1 {
+		t.Errorf("the second attempt made %d connection(s), want 1", made)
+	}
 }
 
 // TestXMPPHandlerDoesNotGoAroundTheProxy: the library opens its connection
@@ -172,6 +194,57 @@ func TestXMPPHandlerDoesNotGoAroundTheProxy(t *testing.T) {
 // connect only, so the handler keeps its own for the rest.
 func TestXMPPHandlerGivesUpOnASilentServer(t *testing.T) {
 	withinTimeout(t, XMPPHandler, &Credential{Username: "alice", Password: "Autumn2026!"})
+}
+
+// TestXMPPHandlerDoesNotWaitForTheServerToSayGoodbye: the logon is settled
+// when the server has accepted it. A server that is slow to end the stream
+// afterwards must not turn an accepted password into a timeout.
+func TestXMPPHandlerDoesNotWaitForTheServerToSayGoodbye(t *testing.T) {
+	server := &fakeXMPP{mechanisms: []string{"PLAIN"}, lingers: make(chan struct{})}
+	target := startServer(t, server.serve)
+	// After the server, so that it runs first: the server's cleanup waits for
+	// its handlers.
+	t.Cleanup(func() { close(server.lingers) })
+
+	type outcome struct {
+		ok  bool
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		ok, err := XMPPHandler(t.Context(), testDialer(t), 300*time.Millisecond, target, &Credential{Username: "alice", Password: "Autumn2026!"})
+		done <- outcome{ok, err}
+	}()
+
+	select {
+	case got := <-done:
+		if !got.ok || got.err != nil {
+			t.Errorf("handler returned (%v, %v), want (true, nil)", got.ok, got.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("handler is still waiting for the server to end the stream")
+	}
+}
+
+// TestXMPPHandlerDeclinesWhenTheEnvironmentNamesAProxy: the library sends its
+// connection through HTTP_PROXY when that is set, which is a path the
+// operator did not choose on the command line.
+func TestXMPPHandlerDeclinesWhenTheEnvironmentNamesAProxy(t *testing.T) {
+	for _, name := range []string{"HTTP_PROXY", "http_proxy"} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, "http://127.0.0.1:1")
+			server := &fakeXMPP{mechanisms: []string{"PLAIN"}}
+			target := startServer(t, server.serve)
+
+			ok, err := XMPPHandler(t.Context(), testDialer(t), time.Second, target, &Credential{Username: "alice", Password: "Autumn2026!"})
+			if ok || err == nil || !strings.Contains(err.Error(), "HTTP_PROXY") {
+				t.Errorf("handler returned (%v, %v), want it to decline because of HTTP_PROXY", ok, err)
+			}
+			if got := server.seen(); len(got) != 0 {
+				t.Errorf("the server was reached: %q", got)
+			}
+		})
+	}
 }
 
 func equalStrings(a, b []string) bool {

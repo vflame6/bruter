@@ -2,7 +2,6 @@ package modules
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"time"
 
@@ -45,8 +44,8 @@ func Neo4jNoAuthHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, tim
 // driver that cannot be set up for the target is an error in any case: the
 // server was not asked.
 func neo4jVerify(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, auth neo4j.AuthToken, refused func(error) bool) (bool, error) {
-	if !dialer.Direct() {
-		return false, errors.New("neo4j: the database driver connects on its own, so the module cannot be used with --proxy or --iface")
+	if err := needsDirectDialing("neo4j", dialer); err != nil {
+		return false, err
 	}
 
 	scheme := "bolt"

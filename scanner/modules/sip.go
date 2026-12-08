@@ -3,6 +3,7 @@ package modules
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"strconv"
@@ -65,13 +66,15 @@ func SIPHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout tim
 	}
 
 	// The registrar is expected to ask for a credential. A 200 means that it
-	// takes the registration without one, which still counts as valid.
+	// takes the registration without one, as it would with any: there is no
+	// credential to find here.
 	code, status, err := readSIPStatus(reader)
 	switch {
 	case err != nil:
 		return false, err
 	case code == 200:
-		return true, nil
+		warnOnce("sip-open/"+addr, "%s registers a SIP client without asking for a credential: there is none to test", addr)
+		return false, errors.New("sip: the registrar asks for no credential, so there is none to find")
 	case code == 403 || code == 404:
 		return false, nil
 	case code != 401:

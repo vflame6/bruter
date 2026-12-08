@@ -423,12 +423,14 @@ func NewScanner(options *Options) (*Scanner, error) {
 	// resolve interface binding IP (nil = OS default)
 	var localAddr net.IP
 	if options.Iface != "" {
-		ip, ifaceErr := utils.GetInterfaceIPv4(options.Iface)
-		if ifaceErr != nil {
-			logger.Infof("interface %q unavailable (%v), using default routing", options.Iface, ifaceErr)
-		} else {
-			localAddr = ip
+		// No falling back to the default route: --iface says where the
+		// attempts are to leave from, and anywhere else is where the operator
+		// did not want them seen coming from.
+		ip, err := utils.GetInterfaceIPv4(options.Iface)
+		if err != nil {
+			return nil, fmt.Errorf("--iface %s cannot be used: %w", options.Iface, err)
 		}
+		localAddr = ip
 	}
 
 	// custom dialer to handle connections, proxy settings and http clients

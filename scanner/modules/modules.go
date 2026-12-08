@@ -2,6 +2,7 @@ package modules
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"sort"
 	"strconv"
@@ -446,6 +447,38 @@ var Modules = map[string]Module{
 			{Username: "Administrator", Password: ""},
 		},
 	},
+}
+
+func init() {
+	guardHandlers()
+}
+
+// guardHandlers wraps every handler in the registry, those of the
+// vulnerability checks included, so that a panic in one ends that attempt
+// with an error and not the whole run. Handlers read what servers send, many
+// of them through client libraries that take it on trust, and a server only
+// has to cut a reply short to find the place where one indexes past the end.
+//
+// It does not reach a goroutine that a library starts on its own.
+func guardHandlers() {
+	for name, module := range Modules {
+		module.Handler = guarded(name, module.Handler)
+		for i := range module.VulnChecks {
+			module.VulnChecks[i].Handler = guarded(name, module.VulnChecks[i].Handler)
+		}
+		Modules[name] = module
+	}
+}
+
+func guarded(name string, handler ModuleHandler) ModuleHandler {
+	return func(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (ok bool, err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				ok, err = false, fmt.Errorf("%s: the module failed on what the server sent: %v", name, r)
+			}
+		}()
+		return handler(ctx, dialer, timeout, target, credential)
+	}
 }
 
 // Names lists every registered module, sorted.

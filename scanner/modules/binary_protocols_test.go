@@ -1121,25 +1121,34 @@ func TestCassandraHandlersGiveUpWhenTheirTimeoutIsOver(t *testing.T) {
 	}
 }
 
-// TestCassandraHandlersWaitOutATLSHandshakeThatNeverComes is pinned as-is, and
-// looks like a bug: nothing bounds the TLS handshake. A server that accepts the
-// connection and does not answer holds the handler for as long as it likes,
-// here well past the timeout, until it hangs up.
-func TestCassandraHandlersWaitOutATLSHandshakeThatNeverComes(t *testing.T) {
-	const (
-		timeout = 5 * time.Millisecond
-		held    = 50 * time.Millisecond
-	)
+// TestCassandraHandlersGiveUpOnATLSHandshakeThatNeverComes: the client library
+// puts no limit on its TLS handshake, and the scanner's first probe of every
+// target is with TLS. A server that accepts the connection and then says
+// nothing must be given up on when the handler's timeout is over.
+func TestCassandraHandlersGiveUpOnATLSHandshakeThatNeverComes(t *testing.T) {
 	handlers := map[string]ModuleHandler{"password": CassandraHandler, "no-auth check": CassandraNoAuthHandler}
 
 	for name, handler := range handlers {
 		t.Run(name, func(t *testing.T) {
-			target := encrypted(startServer(t, func(net.Conn) { time.Sleep(held) }))
+			release := make(chan struct{})
+			target := encrypted(startServer(t, func(net.Conn) { <-release }))
+			// After the server, so that it runs first: the server's cleanup
+			// waits for its handlers.
+			t.Cleanup(func() { close(release) })
 
-			start := time.Now()
-			ok, _ := handler(context.Background(), testDialer(t), timeout, target, &Credential{Username: "alice", Password: "secret"})
-			if elapsed := time.Since(start); ok || elapsed < held {
-				t.Errorf("handler returned %v after %s; it used to stay until the server hung up, %s in", ok, elapsed.Round(time.Millisecond), held)
+			done := make(chan bool, 1)
+			go func() {
+				ok, _ := handler(context.Background(), testDialer(t), 100*time.Millisecond, target, &Credential{Username: "alice", Password: "secret"})
+				done <- ok
+			}()
+
+			select {
+			case ok := <-done:
+				if ok {
+					t.Error("handler reported a logon on a server that never answered")
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("handler is still waiting for the TLS handshake, long after its timeout of 100ms")
 			}
 		})
 	}

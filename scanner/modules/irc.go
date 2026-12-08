@@ -3,7 +3,7 @@ package modules
 import (
 	"bufio"
 	"context"
-	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -19,10 +19,47 @@ import (
 // The password belongs to the server and to no user, so the credential's user
 // name is not used: the client registers under a nickname made up for the
 // attempt.
+//
+// A server with no password welcomes whatever PASS it is sent, and every word
+// of a wordlist would come back as its password. So the first welcome on a
+// target is checked: the server has to turn away a client that sends none.
 func IRCHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
+	if state, _ := target.GetExtra(ircPasswordKey); state == ircPasswordNone {
+		return false, errIRCNoPassword
+	}
+
 	// Behind a colon, where a parameter may hold spaces (RFC 2812, 2.3.1).
-	return ircRegister(ctx, dialer, timeout, target, "PASS :"+credential.Password+"\r\n")
+	welcomed, err := ircRegister(ctx, dialer, timeout, target, "PASS :"+credential.Password+"\r\n")
+	if !welcomed || err != nil {
+		return false, err
+	}
+
+	if state, _ := target.GetExtra(ircPasswordKey); state != ircPasswordRequired {
+		open, err := ircRegister(ctx, dialer, timeout, target, "")
+		switch {
+		case err != nil:
+			// The server could not be asked just now, as when it allows a
+			// host only so many connections. The welcome stands, and the
+			// next one is checked instead.
+		case open:
+			target.SetExtra(ircPasswordKey, ircPasswordNone)
+			warnOnce("irc-open/"+target.Addr(), "%s asks for no IRC server password: there is none to test", target.Addr())
+			return false, errIRCNoPassword
+		default:
+			target.SetExtra(ircPasswordKey, ircPasswordRequired)
+		}
+	}
+	return true, nil
 }
+
+// What has been learnt about a server's password, kept on the target.
+const (
+	ircPasswordKey      = "irc_server_password"
+	ircPasswordRequired = "required"
+	ircPasswordNone     = "none"
+)
+
+var errIRCNoPassword = errors.New("irc: the server asks for no password, so there is none to find; --vulns reports a server like this")
 
 // IRCNoPasswordHandler checks if an IRC server allows connections without a server password.
 func IRCNoPasswordHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
@@ -33,17 +70,7 @@ func IRCNoPasswordHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, t
 // letters or digits, which every server takes. A new one each time, because
 // attempts run side by side and a server lets a nickname in only once. It is
 // a variable so that tests can pin the name.
-var newIRCNick = func() string {
-	const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
-
-	nick := make([]byte, 8)
-	_, _ = rand.Read(nick)
-	nick[0] = alphabet[int(nick[0])%26]
-	for i := 1; i < len(nick); i++ {
-		nick[i] = alphabet[int(nick[i])%len(alphabet)]
-	}
-	return string(nick)
-}
+var newIRCNick = func() string { return randomName(8) }
 
 // ircRegister connects, sends the opening lines (the PASS line, if any) and
 // its registration, and reads the server's replies until one of them settles

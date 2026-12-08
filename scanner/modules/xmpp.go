@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"time"
 
@@ -19,8 +20,15 @@ import (
 // module declines to run with --proxy or --iface: it could only go around
 // them.
 func XMPPHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
-	if !dialer.Direct() {
-		return false, errors.New("xmpp: the client library connects on its own, so the module cannot be used with --proxy or --iface")
+	if err := needsDirectDialing("xmpp", dialer); err != nil {
+		return false, err
+	}
+	// The same library sends its connection through a proxy named in the
+	// environment, which nothing on the command line asked for.
+	if os.Getenv("HTTP_PROXY") != "" || os.Getenv("http_proxy") != "" {
+		err := errors.New("xmpp: the client library would connect through the proxy in HTTP_PROXY; unset it to use this module")
+		warnOnce("xmpp-environment-proxy", "%v", err)
+		return false, err
 	}
 
 	// Use domain from OriginalTarget when available (for SASL JID construction).
@@ -40,16 +48,24 @@ func XMPPHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout ti
 		InsecureAllowUnencryptedAuth: true,
 		TLSConfig:                    tlsCfg,
 		DialTimeout:                  timeout,
-		// The password itself, where the server takes it. The library's SCRAM
-		// announces channel binding in one message and denies it in the next;
-		// a server that checks, as Prosody does, then refuses every logon,
-		// the right password included.
-		Mechanism: "PLAIN",
+	}
+
+	// The password itself, where the server takes it. The library's SCRAM
+	// announces channel binding in one message and denies it in the next; a
+	// server that checks, as Prosody does, then refuses every logon, the right
+	// password included.
+	//
+	// A server that does not offer PLAIN is asked again with whatever the
+	// library picks, and remembered: the library leaves the connection of the
+	// vain request open, and one of those per target is enough.
+	const plainKey, notOffered = "xmpp_plain", "not offered"
+	if state, _ := target.GetExtra(plainKey); state != notOffered {
+		options.Mechanism = "PLAIN"
 	}
 
 	err := xmppLogon(ctx, timeout, options)
-	if err != nil && strings.Contains(err.Error(), "no viable authentication method") {
-		// PLAIN is not on offer here: whatever the library picks instead.
+	if options.Mechanism != "" && err != nil && strings.Contains(err.Error(), "no viable authentication method") {
+		target.SetExtra(plainKey, notOffered)
 		options.Mechanism = ""
 		err = xmppLogon(ctx, timeout, options)
 	}
@@ -79,11 +95,25 @@ func XMPPHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout ti
 func xmppLogon(ctx context.Context, timeout time.Duration, options xmpp.Options) error {
 	done := make(chan error, 1)
 	go func() {
+		// The library parses what the server sends without much suspicion; a
+		// reply that makes it panic must not take the whole run down.
+		defer func() {
+			if r := recover(); r != nil {
+				// Not waited on: the verdict may have gone out already.
+				select {
+				case done <- fmt.Errorf("xmpp: the client library failed on the server's reply: %v", r):
+				default:
+				}
+			}
+		}()
+
 		client, err := options.NewClient()
+		// The verdict first: closing waits for the server to end the stream,
+		// and a slow goodbye is not a failed logon.
+		done <- err
 		if err == nil {
 			_ = client.Close()
 		}
-		done <- err
 	}()
 
 	limit := time.NewTimer(timeout)

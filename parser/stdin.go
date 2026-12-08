@@ -158,8 +158,11 @@ func mapService(svc string, port int) string {
 		if m, ok := serviceMap[svc]; ok {
 			return m
 		}
-		// Some tools use the module name directly
-		if _, ok := modules.Modules[svc]; ok {
+		// Some tools use the module name directly. One name is taken, though:
+		// "svn" on port 3690 is what scanners call svnserve, which the module
+		// of that name, Subversion over HTTP, does not speak.
+		svnserve := svc == "svn" && port == 3690
+		if _, ok := modules.Modules[svc]; ok && !svnserve {
 			return svc
 		}
 	}

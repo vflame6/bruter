@@ -3,7 +3,6 @@ package modules
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"net/url"
 	"strings"
 	"time"
@@ -18,8 +17,8 @@ import (
 // The driver opens its connections itself and takes no dialer, so the module
 // declines to run with --proxy or --iface: it could only go around them.
 func FirebirdHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
-	if !dialer.Direct() {
-		return false, errors.New("firebird: the database driver connects on its own, so the module cannot be used with --proxy or --iface")
+	if err := needsDirectDialing("firebird", dialer); err != nil {
+		return false, err
 	}
 
 	// The driver reads this as a URL: user:password@host:port/database, with

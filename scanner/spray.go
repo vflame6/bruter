@@ -319,6 +319,22 @@ func (s *Scanner) RunSpray(ctx context.Context, command, targets string) error {
 			len(live), len(live), budget.Max(), budget.Max()/len(live))
 	}
 
+	// Rounds are --delay apart so that the directory's lockout window can pass
+	// in between, and that holds across runs: one resumed soon after the last
+	// stopped waits out the rest of the delay first.
+	if last := s.Opts.State.LastWritten(); !last.IsZero() && len(live) > 0 {
+		if wait := s.Opts.Delay - time.Since(last); wait > 0 {
+			logger.Infof("resuming %s after the last recorded attempt; waiting %s to keep rounds --delay apart",
+				time.Since(last).Round(time.Second), wait.Round(time.Second))
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+			}
+		}
+	}
+
 	for i, round := range rounds {
 		if ctx.Err() != nil {
 			break
@@ -349,7 +365,10 @@ func (s *Scanner) RunSpray(ctx context.Context, command, targets string) error {
 			break
 		}
 
-		if i < len(rounds)-1 && !s.sprayPause(ctx) {
+		// The pause keeps two rounds of attempts apart. A round that sent
+		// nothing, because the checkpoint already covers it or every host is
+		// solved, has nothing to keep apart.
+		if attempts > 0 && i < len(rounds)-1 && !s.sprayPause(ctx) {
 			break
 		}
 	}

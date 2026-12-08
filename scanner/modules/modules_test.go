@@ -1,11 +1,17 @@
 package modules
 
 import (
+	"context"
+	"io"
+	"net"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/vflame6/bruter/utils"
 )
 
 func TestModuleRegistryEntriesAreRunnable(t *testing.T) {
@@ -51,5 +57,48 @@ func TestNamesListsEveryModuleSorted(t *testing.T) {
 func TestSVNModuleDefaultsToTheWebPort(t *testing.T) {
 	if got := Modules["svn"].DefaultPort; got != 80 {
 		t.Errorf("svn default port = %d, want 80", got)
+	}
+}
+
+// TestAModuleThatPanicsEndsTheAttemptNotTheRun: handlers read what servers
+// send, many of them through client libraries that take it on trust. A reply
+// that makes one of those panic must come back as an error from that one
+// attempt. The five bytes here are a MySQL greeting cut short, which the
+// driver indexes past.
+func TestAModuleThatPanicsEndsTheAttemptNotTheRun(t *testing.T) {
+	target := startServer(t, func(conn net.Conn) {
+		_, _ = conn.Write([]byte{0x01, 0x00, 0x00, 0x00, 0x0a})
+		// The driver does not get as far as closing a connection it has
+		// tripped over, so the server ends it.
+		_ = conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		_, _ = io.Copy(io.Discard, conn)
+	})
+
+	ok, err := attempt(t, Modules["mysql"].Handler, target, "root", "secret")
+	if ok || err == nil {
+		t.Fatalf("handler returned (%v, %v), want an error", ok, err)
+	}
+	if !strings.Contains(err.Error(), "mysql") {
+		t.Errorf("error = %v, want it to name the module", err)
+	}
+}
+
+// TestEveryRegisteredHandlerIsGuarded: the guard is put on when the registry
+// is set up, on the handlers of the vulnerability checks as well.
+func TestEveryRegisteredHandlerIsGuarded(t *testing.T) {
+	boom := func(context.Context, *utils.ProxyAwareDialer, time.Duration, *Target, *Credential) (bool, error) {
+		panic("boom")
+	}
+	original := Modules["ftp"]
+	t.Cleanup(func() { Modules["ftp"] = original })
+
+	Modules["ftp"] = Module{Handler: boom, VulnChecks: []VulnCheck{{Name: "check", Handler: boom}}}
+	guardHandlers()
+
+	for name, handler := range map[string]ModuleHandler{"module": Modules["ftp"].Handler, "check": Modules["ftp"].VulnChecks[0].Handler} {
+		ok, err := handler(context.Background(), nil, time.Second, &Target{}, &Credential{})
+		if ok || err == nil || !strings.Contains(err.Error(), "boom") {
+			t.Errorf("%s handler returned (%v, %v), want the panic as an error", name, ok, err)
+		}
 	}
 }

@@ -460,3 +460,20 @@ func TestStop_ClosesOutputFile(t *testing.T) {
 	// Double stop should not panic
 	s.Stop()
 }
+
+// TestNewScannerRefusesAnInterfaceItCannotUse: --iface says where the
+// attempts are to leave from, a VPN tunnel as a rule. If that interface is
+// down or misspelt, carrying on over the default route would send them from
+// the one address the operator meant to keep out of it.
+func TestNewScannerRefusesAnInterfaceItCannotUse(t *testing.T) {
+	_, err := NewScanner(&Options{
+		ConcurrentServices: 1, Parallel: 1, Threads: 1, Timeout: time.Second,
+		Iface: "bruter-no-such-if0",
+	})
+	if err == nil {
+		t.Fatal("NewScanner went on without the interface it was told to use")
+	}
+	if !strings.Contains(err.Error(), "bruter-no-such-if0") {
+		t.Errorf("error = %q, want it to name the interface", err)
+	}
+}

@@ -31,6 +31,13 @@ const (
 // signature made with the session key, which only comes out of the account's
 // password.
 func SMBHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
+	if credential.Username == "" {
+		// The library does not log on without a user name. Nothing to ask the
+		// server, and no reason to count a blank line in a list of users
+		// against the host.
+		return false, nil
+	}
+
 	granted, err := smbLogon(ctx, dialer, timeout, target, credential, true)
 	if err != nil {
 		return smbRefusal(err, target.Addr(), credential.Username)
@@ -57,12 +64,20 @@ func SMBNullSessionHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, 
 // With proof set, a session that is neither a guest's nor anonymous is only
 // believed once the server has answered a signed logoff with a signature of
 // its own.
-func smbLogon(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential, proof bool) (uint16, error) {
+func smbLogon(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential, proof bool) (flags uint16, err error) {
 	conn, err := dialer.DialContext(ctx, "tcp", target.Addr())
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = conn.Close() }()
+
+	// The library takes a server at its word in places and trips over replies
+	// that do not add up. One such reply must not take the whole run down.
+	defer func() {
+		if r := recover(); r != nil {
+			flags, err = 0, fmt.Errorf("smb: the client library failed on the server's reply: %v", r)
+		}
+	}()
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 
 	tap := &smbSessionTap{Conn: conn}
@@ -83,7 +98,7 @@ func smbLogon(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.
 	if granted < 0 {
 		return 0, errors.New("smb: the session was set up, but the reply that granted it was not seen")
 	}
-	flags := uint16(granted)
+	flags = uint16(granted)
 
 	if proof && flags&(smbSessionGuest|smbSessionAnonymous) == 0 {
 		if err := session.Logoff(); err != nil {
@@ -116,54 +131,85 @@ func smbRefusal(err error, where, account string) (bool, error) {
 }
 
 // smbSessionTap is a connection that reads the server's replies over the
-// library's shoulder and notes the flags of the SESSION_SETUP response that
-// completes a logon. The library keeps them to itself, and they are the one
-// place a server says that the session it granted is a guest's.
+// library's shoulder, for two things the library does not do itself.
+//
+// It notes the flags of the SESSION_SETUP response that completes a logon:
+// the library keeps them to itself, and they are the one place a server says
+// that the session it granted is a guest's. And it stops a packet too short
+// to be SMB2 before the library gets to it, where it would crash a goroutine
+// that nothing can recover.
 type smbSessionTap struct {
 	net.Conn
-	partial []byte       // an incoming packet that is not complete yet
+
+	// The stream is a sequence of packets, each behind a four-byte header
+	// that holds its length (MS-SMB2 2.1).
+	header [4]byte
+	have   int    // bytes of the header read so far
+	left   int    // bytes of the current packet still to come
+	packet []byte // the current packet, kept while a logon is being watched for
+	keep   bool
+
+	broken  error        // set once the stream has stopped making sense
 	granted atomic.Int32 // session flags of the completed logon; negative until it is seen
 }
 
 func (t *smbSessionTap) Read(p []byte) (int, error) {
+	if t.broken != nil {
+		return 0, t.broken
+	}
 	n, err := t.Conn.Read(p)
-	if t.granted.Load() < 0 {
-		t.note(p[:n])
+	t.note(p[:n])
+	if t.broken != nil {
+		return 0, t.broken
 	}
 	return n, err
 }
 
-// note takes the next bytes of the stream. It is a sequence of packets, each
-// behind a four-byte header that holds its length (MS-SMB2 2.1).
+// note takes the next bytes of the stream.
 func (t *smbSessionTap) note(data []byte) {
 	const (
-		sessionSetup = 1       // SMB2 command
-		largest      = 1 << 16 // session setup happens in small packets
+		smallest = 64      // an SMB2 header (MS-SMB2 2.2.1)
+		largest  = 1 << 16 // session setup happens in small packets
 	)
 
-	t.partial = append(t.partial, data...)
-	for len(t.partial) >= 4 {
-		length := int(t.partial[1])<<16 | int(t.partial[2])<<8 | int(t.partial[3])
-		if length > largest {
-			// Not a session being set up; leave the stream to the library.
-			t.partial = nil
-			return
+	for len(data) > 0 {
+		if t.left == 0 {
+			n := copy(t.header[t.have:], data)
+			t.have, data = t.have+n, data[n:]
+			if t.have < len(t.header) {
+				return
+			}
+			t.have = 0
+			t.left = int(t.header[1])<<16 | int(t.header[2])<<8 | int(t.header[3])
+			if t.left < smallest {
+				t.broken = fmt.Errorf("smb: the server sent a packet of %d bytes, too short to be SMB2", t.left)
+				return
+			}
+			t.keep, t.packet = t.granted.Load() < 0 && t.left <= largest, t.packet[:0]
+			continue
 		}
-		if len(t.partial) < 4+length {
-			return
-		}
-		packet := t.partial[4 : 4+length]
-		t.partial = t.partial[4+length:]
 
-		// The header (MS-SMB2 2.2.1.2) has the status at offset 8 and the
-		// command at 12; the response body (2.2.6) follows it with the flags
-		// in its third and fourth byte.
-		if len(packet) >= 64+4 && string(packet[:4]) == "\xfeSMB" &&
-			binary.LittleEndian.Uint16(packet[12:]) == sessionSetup &&
-			binary.LittleEndian.Uint32(packet[8:]) == 0 {
-			t.granted.Store(int32(binary.LittleEndian.Uint16(packet[64+2:])))
-			t.partial = nil
-			return
+		n := min(len(data), t.left)
+		if t.keep {
+			t.packet = append(t.packet, data[:n]...)
 		}
+		t.left, data = t.left-n, data[n:]
+		if t.left == 0 && t.keep {
+			t.inspect(t.packet)
+		}
+	}
+}
+
+// inspect looks at one complete packet for the response that grants a
+// session. The header (MS-SMB2 2.2.1.2) has the status at offset 8 and the
+// command at 12; the response body (2.2.6) follows it with the flags in its
+// third and fourth byte.
+func (t *smbSessionTap) inspect(packet []byte) {
+	const sessionSetup = 1 // SMB2 command
+
+	if len(packet) >= 64+4 && string(packet[:4]) == "\xfeSMB" &&
+		binary.LittleEndian.Uint16(packet[12:]) == sessionSetup &&
+		binary.LittleEndian.Uint32(packet[8:]) == 0 {
+		t.granted.Store(int32(binary.LittleEndian.Uint16(packet[64+2:])))
 	}
 }

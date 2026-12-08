@@ -2,6 +2,7 @@ package modules
 
 import (
 	"context"
+	"net"
 	"strings"
 	"time"
 
@@ -47,7 +48,7 @@ func cassandraStartup(dialer *utils.ProxyAwareDialer, timeout time.Duration, tar
 	cluster.Port = target.Port
 	cluster.Timeout = timeout
 	cluster.ConnectTimeout = timeout
-	cluster.Dialer = dialer // proxy/interface support via ProxyAwareDialer
+	cluster.Dialer = deadlineDialer{dialer, timeout} // proxy/interface support via ProxyAwareDialer
 	cluster.Authenticator = authenticator
 	cluster.Consistency = gocql.One
 	cluster.DisableInitialHostLookup = true
@@ -68,4 +69,22 @@ func cassandraStartup(dialer *utils.ProxyAwareDialer, timeout time.Duration, tar
 	session.Close()
 
 	return nil
+}
+
+// deadlineDialer connects through the scanner's dialer and gives every
+// connection a deadline to start with. gocql runs its TLS handshake on the
+// connection with no limit of its own, so a server that accepts and then
+// says nothing would hold the attempt for as long as it liked.
+type deadlineDialer struct {
+	dialer  *utils.ProxyAwareDialer
+	timeout time.Duration
+}
+
+func (d deadlineDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	conn, err := d.dialer.DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Now().Add(d.timeout))
+	return conn, nil
 }

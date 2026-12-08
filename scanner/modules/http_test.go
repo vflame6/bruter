@@ -619,3 +619,34 @@ func TestVaultHandlerKeepsTheUsernameInOnePathSegment(t *testing.T) {
 		})
 	}
 }
+
+// TestVaultHandlersDoNotFollowARedirectToAnotherHost: a redirect is the
+// target's to send, and a POST that follows one (307) carries the password
+// with it. The host it names was not chosen by anyone running the scan.
+func TestVaultHandlersDoNotFollowARedirectToAnotherHost(t *testing.T) {
+	handlers := map[string]ModuleHandler{"login": VaultHandler, "no-auth check": VaultNoAuthHandler}
+
+	for name, handler := range handlers {
+		t.Run(name, func(t *testing.T) {
+			var elsewhere atomic.Int32
+			other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				elsewhere.Add(1)
+				_, _ = w.Write([]byte(`{"auth":{"client_token":"s.token"},"initialized":true}`))
+			}))
+			t.Cleanup(other.Close)
+
+			vault := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, other.URL+r.URL.Path, http.StatusTemporaryRedirect)
+			}))
+			t.Cleanup(vault.Close)
+
+			ok, err := attempt(t, handler, targetFor(t, vault, ""), "alice", "Autumn2026!")
+			if ok {
+				t.Errorf("handler reported a logon that another host answered (error: %v)", err)
+			}
+			if n := elsewhere.Load(); n != 0 {
+				t.Errorf("%d request(s) were sent to the host the redirect named", n)
+			}
+		})
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/vflame6/bruter/logger"
 )
@@ -36,6 +37,10 @@ type StateStore struct {
 	pending int
 	loaded  int
 
+	// lastWritten is when the checkpoint that was loaded had last been
+	// written to: the end of the run before this one, near enough.
+	lastWritten time.Time
+
 	// needsNewline is set when the file on disk ended mid-line, which happens
 	// when the previous run was killed between a write and its flush.
 	needsNewline bool
@@ -57,6 +62,9 @@ func OpenStateStore(path string) (*StateStore, error) {
 			_ = existing.Close()
 			return nil, fmt.Errorf("read checkpoint %s: %w", path, loadErr)
 		}
+		if info, statErr := existing.Stat(); statErr == nil && len(s.done) > 0 {
+			s.lastWritten = info.ModTime()
+		}
 		_ = existing.Close()
 		s.loaded = len(s.done)
 	case os.IsNotExist(err):
@@ -74,6 +82,15 @@ func OpenStateStore(path string) (*StateStore, error) {
 	s.file = file
 	s.writer = bufio.NewWriter(file)
 	return s, nil
+}
+
+// LastWritten reports when the checkpoint this run resumed from was last
+// written to, and the zero time when the run did not resume from one.
+func (s *StateStore) LastWritten() time.Time {
+	if s == nil {
+		return time.Time{}
+	}
+	return s.lastWritten
 }
 
 func (s *StateStore) load(f *os.File) error {

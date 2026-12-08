@@ -3,6 +3,7 @@ package scanner
 import (
 	"context"
 	"errors"
+	"os"
 	"reflect"
 	"slices"
 	"sync"
@@ -777,5 +778,117 @@ func TestRunSprayChargesOnlyTheAttemptsItMade(t *testing.T) {
 		if budget.remaining([]string{user}) != 1 {
 			t.Errorf("%s was never tried but has no budget left", user)
 		}
+	}
+}
+
+// resumedSpray runs one spray of alice against one host with the given
+// passwords, on the checkpoint at path, and returns the attempts it made. The
+// module is one registered with rec as its handler.
+func resumedSpray(t *testing.T, module string, rec *recorder, path string, delay time.Duration, passwords ...string) []recordedAttempt {
+	t.Helper()
+	before := len(wordlistAttempts(rec, "alice"))
+
+	state, err := OpenStateStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newSprayScanner(&Options{
+		Parallel: 1, Threads: 1, Timeout: time.Second,
+		Delay: delay, Spray: true, NoStats: true,
+		MaxAttemptsPerUser: 2,
+		UsernameList:       []string{"alice"},
+		PasswordList:       passwords,
+		State:              state,
+	})
+
+	done := make(chan error, 1)
+	go func() { done <- s.RunSpray(context.Background(), module, "127.0.0.1:9") }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RunSpray: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the spray did not return")
+	}
+	return wordlistAttempts(rec, "alice")[before:]
+}
+
+// TestRunSprayResumedKeepsItsDistanceFromTheLastRun: rounds are --delay apart
+// so that the directory's lockout window can pass in between. A run resumed a
+// moment after the last one stopped has to wait out the rest of that delay
+// before its first attempt.
+func TestRunSprayResumedKeepsItsDistanceFromTheLastRun(t *testing.T) {
+	const delay = 400 * time.Millisecond
+	path := tempCheckpoint(t)
+	rec := &recorder{}
+	registerTestModule(t, "spraytest-resume-2", modules.Module{DefaultPort: 9, Handler: rec.handler()})
+
+	resumedSpray(t, "spraytest-resume-2", rec, path, delay, "p1")
+
+	start := time.Now()
+	second := resumedSpray(t, "spraytest-resume-2", rec, path, delay, "p1", "p2")
+	if len(second) != 1 || second[0].Password != "p2" {
+		t.Fatalf("the resumed run tried %+v, want p2 alone", second)
+	}
+	if waited := time.Since(start); waited < delay/2 {
+		t.Errorf("the resumed run made its attempt %s after the last run ended, with rounds meant to be %s apart", waited.Round(time.Millisecond), delay)
+	}
+}
+
+// TestRunSprayDoesNotPauseAfterARoundThatSentNothing: the pause keeps two
+// rounds of attempts apart. A round the checkpoint already covers sends none,
+// and waiting after it would add hours to a resumed campaign for nothing.
+func TestRunSprayDoesNotPauseAfterARoundThatSentNothing(t *testing.T) {
+	const delay = 2 * time.Second
+	path := tempCheckpoint(t)
+
+	state, err := OpenStateStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, password := range []string{"p1", "p2", "p3"} {
+		state.Record("127.0.0.1:9", "spraytest-resume-3", "bob", password)
+	}
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Long ago, so that the wait after a recent run does not come into it.
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := &recorder{}
+	registerTestModule(t, "spraytest-resume-3", modules.Module{DefaultPort: 9, Handler: rec.handler()})
+	state, err = OpenStateStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newSprayScanner(&Options{
+		Parallel: 1, Threads: 1, Timeout: time.Second,
+		Delay: delay, Spray: true, NoStats: true,
+		UsernameList: []string{"bob"},
+		PasswordList: []string{"p1", "p2", "p3", "p4"},
+		State:        state,
+	})
+
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { done <- s.RunSpray(context.Background(), "spraytest-resume-3", "127.0.0.1:9") }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RunSpray: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the spray did not return")
+	}
+
+	if got := wordlistAttempts(rec, "bob"); len(got) != 1 || got[0].Password != "p4" {
+		t.Errorf("attempts = %+v, want p4 alone", got)
+	}
+	if elapsed := time.Since(start); elapsed > delay {
+		t.Errorf("the run took %s; it paused after rounds that sent nothing", elapsed.Round(time.Millisecond))
 	}
 }

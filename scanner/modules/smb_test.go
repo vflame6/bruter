@@ -29,6 +29,8 @@ type fakeSMB struct {
 	strangersAsGuest bool   // "map to guest = Bad User": an unknown name gets a guest session
 	guestIsAnonymous bool   // the name "Guest" gets an anonymous session
 	yesToEveryone    bool   // every logon "succeeds": nothing here knows a password
+	namesNoMechanism bool   // the challenge comes without the mechanism it belongs to
+	claimsEncryption bool   // a real logon is granted with the encrypt flag, which SMB 2.1 has no keys for
 
 	mu     sync.Mutex
 	logons []string // "DOMAIN\user" of every logon attempted
@@ -159,7 +161,11 @@ func (f *fakeSMB) serve(conn net.Conn) {
 	negotiate := first[at:]
 	serverChallenge := randomBytes(8)
 	challenge := ntlmChallengeMessage(binary.LittleEndian.Uint32(negotiate[12:]), serverChallenge)
-	token, err := asn1.MarshalWithParams(spnegoReply{NegState: 1, SupportedMech: ntlmMechanism, ResponseToken: challenge}, "explicit,tag:1")
+	offer := spnegoReply{NegState: 1, SupportedMech: ntlmMechanism, ResponseToken: challenge}
+	if f.namesNoMechanism {
+		offer.SupportedMech = nil
+	}
+	token, err := asn1.MarshalWithParams(offer, "explicit,tag:1")
 	if err != nil {
 		panic(err)
 	}
@@ -189,7 +195,11 @@ func (f *fakeSMB) serve(conn net.Conn) {
 		writeSMBPacket(conn, smbReply(second, 0, sessionID, smbSessionReply(0, nil)))
 	case seen.ok:
 		signingKey = seen.exportedKey
-		accepted := smbReply(second, 0, sessionID, smbSessionReply(0, nil))
+		var flags uint16
+		if f.claimsEncryption {
+			flags = 0x4 // SMB2_SESSION_FLAG_ENCRYPT_DATA
+		}
+		accepted := smbReply(second, 0, sessionID, smbSessionReply(flags, nil))
 		signSMB(accepted, signingKey)
 		writeSMBPacket(conn, accepted)
 	case strings.EqualFold(name, "guest") && f.guestIsAnonymous:
@@ -338,6 +348,11 @@ func TestSMBHandlerReadsTheStatusOfARefusal(t *testing.T) {
 		// The password was right; the account just cannot log on with it.
 		{"password expired", 0xC0000071, true, false},
 		{"password must change", 0xC0000224, true, false},
+		{"workstation restriction", 0xC0000070, true, false},
+		// Given to every NTLM logon of an account in Protected Users, right
+		// password or wrong: reported as cracked, such an account would be a
+		// false finding with the first password tried.
+		{"account restriction", 0xC000006E, false, false},
 		// The account is out of use, whatever the password.
 		{"account disabled", 0xC0000072, false, false},
 		{"account locked out", 0xC0000234, false, false},
@@ -370,5 +385,57 @@ func TestSMBHandlerReportsAServerThatIsNotSMB(t *testing.T) {
 	ok, err := attempt(t, SMBHandler, target, "alice", "Autumn2026!")
 	if ok || err == nil {
 		t.Errorf("handler returned (%v, %v), want an error", ok, err)
+	}
+}
+
+// TestSMBHandlerSurvivesWhatAServerCanSend: the client library takes a server
+// at its word in places, and trips over replies that do not add up. None of
+// them may take the whole run down: each has to come back as an error.
+func TestSMBHandlerSurvivesWhatAServerCanSend(t *testing.T) {
+	servers := map[string]func(t *testing.T) *Target{
+		"a reply too short to be an SMB2 packet": func(t *testing.T) *Target {
+			return startServer(t, func(conn net.Conn) {
+				if _, ok := readSMBPacket(conn, smbNegotiate); ok {
+					_, _ = conn.Write([]byte{0, 0, 0, 4, 0xfe, 'S', 'M', 'B'})
+					_, _ = io.Copy(io.Discard, conn)
+				}
+			})
+		},
+		"a challenge that names no mechanism": func(t *testing.T) *Target {
+			server := newFakeSMB(t)
+			server.namesNoMechanism = true
+			return server.target()
+		},
+		"a session with encryption on a dialect that has none": func(t *testing.T) *Target {
+			server := newFakeSMB(t)
+			server.claimsEncryption = true
+			return server.target()
+		},
+	}
+
+	for name, server := range servers {
+		t.Run(name, func(t *testing.T) {
+			ok, err := attempt(t, SMBHandler, server(t), "alice", "Autumn2026!")
+			if ok || err == nil {
+				t.Errorf("handler returned (%v, %v), want an error", ok, err)
+			}
+		})
+	}
+}
+
+// TestSMBHandlerTurnsDownAnEmptyUserNameItself: the library refuses to log on
+// without a user name, before it connects. A blank line in a list of users is
+// not a reason to count the host as failing.
+func TestSMBHandlerTurnsDownAnEmptyUserNameItself(t *testing.T) {
+	server := newFakeSMB(t)
+
+	ok, err := attempt(t, SMBHandler, server.target(), "", "Autumn2026!")
+	if ok || err != nil {
+		t.Errorf("handler returned (%v, %v), want (false, nil)", ok, err)
+	}
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	if len(server.logons) != 0 {
+		t.Errorf("the server saw logons %q, want none", server.logons)
 	}
 }

@@ -99,6 +99,14 @@ func sshPasswordFailure(err error) (refused, unavailable bool) {
 		return false, true
 	}
 
+	// A server that allows a connection few failed logons (sshd's
+	// MaxAuthTries) answers the last of them by disconnecting. This client
+	// makes one attempt per connection, so the failure it counts is this
+	// password's.
+	if strings.Contains(msg, "too many authentication failures") {
+		return true, false
+	}
+
 	// A server that disconnects instead says so in words of its own:
 	// - "No supported authentication methods available (server sent: publickey)"
 	// - "Permission denied (publickey)"

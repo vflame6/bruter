@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -224,6 +225,8 @@ func TestRexecLogonSendsTheAccountAndReadsTheVerdict(t *testing.T) {
 		{name: "accepted", reply: says("\x00uid=1000(alice) gid=1000(alice)\n"), want: true},
 		{name: "refused in words", reply: says("\x01Login incorrect.\n")},
 		{name: "wrong password in words", reply: says("\x01Password incorrect.\n")},
+		// Other systems word it their own way; AIX does so like this.
+		{name: "refused in the words of AIX", reply: says("\x01rexecd: 0826-604 The login is not correct.\n")},
 		// A server built with PAM turns a logon down by hanging up.
 		{name: "refused by hanging up", reply: nil},
 		// The server has 15 characters of room for each; a longer value
@@ -257,6 +260,7 @@ func TestRshTrustSendsTheUserTwiceAndReadsTheVerdict(t *testing.T) {
 		{name: "trusted", reply: says("\x00uid=1000(alice) gid=1000(alice)\n"), want: true},
 		{name: "not trusted", reply: says("\x01Permission denied.\n")},
 		{name: "no such user", reply: says("\x01Login incorrect.\n")},
+		{name: "not trusted, in the words of AIX", reply: says("\x01rshd: 0826-813 Permission is denied.\n")},
 		{name: "a user name the server has no room for", reply: says("\x01remuser too long\n")},
 		// What rshd does to a connection from an ordinary source port.
 		{name: "hung up on", reply: nil, wantErr: "source port"},
@@ -275,7 +279,7 @@ func TestRloginTrustTellsAShellFromAPasswordPrompt(t *testing.T) {
 	// wait for, and waiting out the timeout would cost that long per finding.
 	exchange := func(conn net.Conn) (bool, error) {
 		start := time.Now()
-		trusted, err := rloginTrusted(conn, "alice", 150*time.Millisecond)
+		trusted, err := rloginTrusted(conn, "alice", 150*time.Millisecond, time.Now().Add(2*time.Second))
 		if elapsed := time.Since(start); elapsed > time.Second {
 			t.Errorf("the verdict took %s, want it soon after the session went quiet", elapsed.Round(time.Millisecond))
 		}
@@ -287,12 +291,141 @@ func TestRloginTrustTellsAShellFromAPasswordPrompt(t *testing.T) {
 		{name: "trusted, the account's shell exits at once", reply: says("\x00This account is currently not available.\r\n"), want: true},
 		{name: "not trusted", reply: saysAndWaits("\x00Password: ")},
 		{name: "not trusted, the prompt comes late", reply: saysAndWaits("\x00", "\r\n", "Password: ")},
+		// What counts is what the session is left waiting for, not every
+		// word that went by.
+		{name: "trusted, after a notice that mentions the password", reply: saysAndWaits("\x00Warning: your password will expire in 5 days\r\n", "Last login: Mon Dec  7\r\n", "$ "), want: true},
+		{name: "not trusted, asked to log in again", reply: saysAndWaits("\x00Login incorrect\r\n", "login: ")},
+		{name: "not trusted, asked for a passcode", reply: saysAndWaits("\x00Enter PASSCODE: ")},
+		// The server's own trouble, which some send behind the zero byte.
+		{name: "the server cannot open a session", reply: says("\x00rlogind: Out of ptys.\r\n"), wantErr: "Out of ptys"},
 		{name: "a user name the server has no room for", reply: says("\x01rlogind: remuser too long.\r\n")},
 		// What rlogind does to a connection from an ordinary source port.
 		{name: "client turned away", reply: says("\x01rlogind: Permission denied.\r\n"), wantErr: "Permission denied"},
 		{name: "accepted and then nothing", reply: says("\x00"), wantErr: "rlogin"},
 		{name: "hung up on", reply: nil, wantErr: "rlogin"},
 		{name: "another service on the port", reply: says("SSH-2.0-OpenSSH_9.6\r\n"), wantErr: "rlogin"},
+	})
+}
+
+// TestRServiceRepliesAreReadWithinBounds: what follows a status byte is the
+// server's to choose, in length and in pace.
+func TestRServiceRepliesAreReadWithinBounds(t *testing.T) {
+	t.Run("an error line that never ends", func(t *testing.T) {
+		// More than a connection's buffers hold: the server can only get rid
+		// of all of it if the client reads all of it.
+		const endless = 32 << 20
+		taken := make(chan int, 1)
+		target := startServer(t, func(conn net.Conn) {
+			_, _ = conn.Write([]byte("\x01"))
+			n, _ := conn.Write(bytes.Repeat([]byte("A"), endless))
+			taken <- n
+		})
+
+		conn := dialed(t, target)
+		_, err := rshTrusted(conn, "alice")
+		// As the handler does: with the answer in hand it hangs up.
+		_ = conn.Close()
+
+		if err != nil && len(err.Error()) > 1024 {
+			t.Errorf("the error carries %d bytes of the server's reply", len(err.Error()))
+		}
+		select {
+		case n := <-taken:
+			if n == endless {
+				t.Errorf("the handler read all %d bytes of a line that had no end", n)
+			}
+		case <-time.After(3 * time.Second):
+			t.Error("the server is still writing: the connection was not closed")
+		}
+	})
+
+	t.Run("an rlogin session that trickles on", func(t *testing.T) {
+		target := startServer(t, func(conn net.Conn) {
+			_, _ = conn.Write([]byte("\x00"))
+			for {
+				if _, err := conn.Write([]byte(".")); err != nil {
+					return
+				}
+				time.Sleep(40 * time.Millisecond)
+			}
+		})
+
+		conn := dialed(t, target)
+		start := time.Now()
+		_, _ = rloginTrusted(conn, "alice", 150*time.Millisecond, start.Add(400*time.Millisecond))
+		if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+			t.Errorf("the attempt ran for %s past a deadline of 400ms", elapsed.Round(time.Millisecond))
+		}
+	})
+}
+
+// rloginHost is an rlogin server that trusts the users named and asks
+// everyone else for a password, or, with nobody named, opens a session for
+// whoever asks.
+func rloginHost(t *testing.T, asked *[]string, trusted ...string) *Target {
+	var mu sync.Mutex
+	return startServer(t, func(conn net.Conn) {
+		request := make([]byte, 64)
+		n, _ := conn.Read(request)
+		fields := strings.Split(string(request[:n]), "\x00")
+		if len(fields) < 3 {
+			return
+		}
+		mu.Lock()
+		*asked = append(*asked, fields[2])
+		mu.Unlock()
+
+		if len(trusted) == 0 || slices.Contains(trusted, fields[2]) {
+			_, _ = conn.Write([]byte("\x00Last login: Mon Dec  7\r\n$ "))
+		} else {
+			_, _ = conn.Write([]byte("\x00Password: "))
+		}
+		_, _ = io.Copy(io.Discard, conn)
+	})
+}
+
+// TestRloginCheckMakesSureTheServerCanBeRead: the verdict comes from what the
+// server prints, which the module can only read on a server that asks an
+// untrusted user for a password. So the first user found trusted on a target
+// is checked against a name made up on the spot.
+func TestRloginCheckMakesSureTheServerCanBeRead(t *testing.T) {
+	check := func(target *Target, username string) (bool, error) {
+		return rloginCheck(target, username, 2*time.Second, 100*time.Millisecond, func() (net.Conn, error) {
+			return net.Dial("tcp", target.Addr())
+		})
+	}
+
+	t.Run("a server that trusts alice", func(t *testing.T) {
+		var asked []string
+		target := rloginHost(t, &asked, "alice")
+
+		for range 2 {
+			if ok, err := check(target, "alice"); !ok || err != nil {
+				t.Fatalf("alice: (%v, %v), want (true, nil)", ok, err)
+			}
+		}
+		if ok, err := check(target, "bob"); ok || err != nil {
+			t.Errorf("bob: (%v, %v), want (false, nil)", ok, err)
+		}
+		// alice, one made-up name to compare with, then alice and bob alone.
+		if len(asked) != 4 || asked[0] != "alice" || asked[1] == "alice" || asked[2] != "alice" || asked[3] != "bob" {
+			t.Errorf("the server was asked about %q, want alice, a made-up name, alice, bob", asked)
+		}
+	})
+
+	t.Run("a server that opens a session for anybody", func(t *testing.T) {
+		var asked []string
+		target := rloginHost(t, &asked)
+
+		for range 2 {
+			ok, err := check(target, "alice")
+			if ok || err == nil || !strings.Contains(err.Error(), "cannot be told") {
+				t.Fatalf("alice: (%v, %v), want an error saying that trust cannot be told on this server", ok, err)
+			}
+		}
+		if len(asked) != 2 {
+			t.Errorf("the server was asked %d time(s), want twice: once it is known, it is not asked again", len(asked))
+		}
 	})
 }
 

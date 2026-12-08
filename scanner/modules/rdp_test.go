@@ -785,7 +785,12 @@ func TestRDPHandlerReadsTheServersStatusCode(t *testing.T) {
 		// The password was right; the account just cannot log on with it.
 		{"password expired", 0xC0000071, true, false},
 		{"password must change", 0xC0000224, true, false},
-		{"account restriction", 0xC000006E, true, false},
+		{"logon hours", 0xC000006F, true, false},
+		{"logon type not granted", 0xC000015B, true, false},
+		// A domain controller answers every NTLM logon of an account in
+		// Protected Users this way, whatever the password. It is not a verdict
+		// on the password, and not a fault of the server either.
+		{"account restriction", 0xC000006E, false, false},
 		// The account is out of use, whatever the password.
 		{"account disabled", 0xC0000072, false, false},
 		{"account locked out", 0xC0000234, false, false},

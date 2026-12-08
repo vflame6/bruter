@@ -124,31 +124,48 @@ func (w *rtspPathWalk) close() {
 	}
 }
 
-// discoverRTSPPath probes the target to find a valid RTSP stream path.
-// A valid path is one that returns 200 (no auth) or 401 (auth required).
-// The discovered path is cached in target.Extra["rtsp_path"] for reuse.
+// errRTSPOpen is what a credential attempt comes to on a server whose streams
+// need no credential.
+var errRTSPOpen = errors.New("rtsp: every stream path that answers is served without a credential, so there is none to find; --vulns reports a server like this")
+
+// discoverRTSPPath probes the target for a stream path to try credentials on:
+// the first one that answers 401 to a client without any. A path that
+// answers 200 is no use for that, since it would answer 200 to every
+// credential as well; a server with paths of that kind only has nothing to
+// test. What is found is kept on the target (rtsp_path, or rtsp_open).
 func discoverRTSPPath(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target) (string, error) {
 	// Check cache first
 	if path, ok := target.GetExtra("rtsp_path"); ok {
 		return path, nil
 	}
+	if _, open := target.GetExtra("rtsp_open"); open {
+		return "", errRTSPOpen
+	}
 
 	walk := &rtspPathWalk{ctx: ctx, dialer: dialer, timeout: timeout, target: target}
 	defer walk.close()
 
+	open := false
 	for _, path := range rtspPaths {
 		code, err := walk.describe(path)
 		if err != nil {
 			return "", err
 		}
-		if code == 200 || code == 401 {
-			// Valid path found — cache it
+		switch code {
+		case 401:
 			target.SetExtra("rtsp_path", path)
 			return path, nil
+		case 200:
+			open = true
 		}
 		// Any other answer (400, 404, 451, 453 as a rule): not this path.
 	}
 
+	if open {
+		target.SetExtra("rtsp_open", "yes")
+		warnOnce("rtsp-open/"+target.Addr(), "%s serves its RTSP streams without a credential: there is none to test", target.Addr())
+		return "", errRTSPOpen
+	}
 	return "", fmt.Errorf("no valid RTSP stream path found on %s", target.Addr())
 }
 
@@ -156,10 +173,9 @@ func discoverRTSPPath(ctx context.Context, dialer *utils.ProxyAwareDialer, timeo
 // Uses a cached stream path (discovered once per target) to avoid redundant path probing.
 // Tries Basic auth first, then falls back to Digest if a challenge is offered.
 //
-// The path is one the server answered without a credential, with a stream or
-// with a demand for one. Sent a credential, it accepts it by describing the
-// stream, or by saying that there is none at the path: it looks only on
-// behalf of a client it has let in.
+// The path is one the server would not describe without a credential. Sent
+// one, it accepts it by describing the stream, or by saying that there is
+// none at the path: it looks only on behalf of a client it has let in.
 func RTSPHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
 	path, err := discoverRTSPPath(ctx, dialer, timeout, target)
 	if err != nil {
