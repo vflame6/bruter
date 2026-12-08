@@ -40,6 +40,19 @@ data stores and C2 panels as readily as it does SSH.
 - **Built-in default wordlists** — usernames and passwords with `--defaults`
 - **Parallel execution** — configurable per-host threading and concurrent hosts
 - **Smart probing** — auto-detects TLS and tests default credentials before brute
+- **No hits that are not credentials** — a server that lets anybody in, or
+  answers every logon alike, is reported once as `[any-credential]` instead of
+  as one "valid" pair after another
+- **Open services are findings in every run** — a target that asks for no
+  credential at all (a Telnet shell without a login, a VNC desktop without a
+  password, an open registrar, cache or key store) gets the module's checks
+  even without `--vulns`, so the result names what it is instead of the run
+  ending on "0 found"
+- **Says what it could not test** — an attempt that got no answer is tried
+  again when the rest of the list is done, and what still got none is counted
+  at the end of the run, not passed off as a wrong password. So is a password
+  put to an account the server had locked: it stays out of the checkpoint,
+  and a later `--resume` tries it again
 - **SOCKS5 proxy support** — with optional proxy authentication
 - **Interface binding** — bind to a specific network interface with `-I`
 - **JSONL output** — `-j` for piping into your own tooling
@@ -73,7 +86,25 @@ port below 1024, so both have to be run as root.
 `oracle` needs `--database`: an Oracle listener serves several databases and
 lets nobody log on without naming one, by service name (`XEPDB1`, `ORCL`) or
 by SID. Mind the wordlist length: a default Oracle profile locks an account
-for a day after ten failed logons.
+for a day after ten failed logons. `firebird` takes `--database` too, for a
+path or alias, but finds a password without one, and `postgres` for a
+database other than `postgres`.
+
+Several servers answer the right password of an account that may not log on
+with something other than a logon: an expired or must-change password, a
+disabled account, a role without the right to connect, a missing home
+directory or default database. Where the server says so to the right
+password only, bruter reports the credential and prints the reason next to
+it.
+
+A locked account is the opposite case: the server turns it down before it
+looks at the password, the right one as much as any. MySQL, Oracle, SQL
+Server, Vault, a Windows or Samba logon and a KDC all do. Those passwords are
+not reported as wrong: the end of the run counts them as not tested, and they
+are left out of the `--resume` checkpoint. Vault locks a user for fifteen
+minutes after five wrong passwords unless it is told otherwise, so against
+Vault a plain wordlist tests five passwords per user; `--spray` with a
+`--delay` to match is the way through a longer list.
 
 ## Usage
 
@@ -138,9 +169,10 @@ Flags:
       --domain=""                Active Directory or Kerberos realm for modules
                                  that need one (kerberos, kerberos-enum).
                                  Usernames written as user@REALM override it
-      --database=""              Database to log on to, for modules that need
-                                 one (oracle: a service name or SID, such as
-                                 XEPDB1 or ORCL)
+      --database=""              Database to log on to: a service name or SID
+                                 for oracle, which needs one (XEPDB1, ORCL);
+                                 a path or alias for firebird; a database other
+                                 than postgres for postgres
       --mcp-scope=""             File listing the hosts and CIDR blocks an MCP
                                  client may test, one per line. Without it the
                                  server exposes read-only tools only

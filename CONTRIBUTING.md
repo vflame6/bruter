@@ -50,7 +50,7 @@ Linux, macOS and Windows against the Go floor and current stable.
 | `utils/` | Dialers, proxy/TLS helpers, DNS, file and string helpers |
 | `wordlists/` | Embedded default wordlists (`--defaults`) |
 | `skills/bruter/` | Agent skill published for `npx skills add` |
-| `tests/` | Docker-based integration scripts, one per module |
+| `tests/` | Docker-based integration scripts, one per module (`addc.sh` covers the four Active Directory ones) |
 
 ---
 
@@ -119,6 +119,43 @@ func ExampleHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout
 Returning an error for a rejected password is the most common mistake: it burns
 the retry budget and makes `bruter` give up on a perfectly reachable host after
 30 wrong guesses.
+
+The opposite mistake costs more: `false, nil` for anything that is not the
+server's word on the credential. A dropped connection, a timeout, "too many
+connections", a ban, a mechanism the server does not offer: none of them says
+the password is wrong, and reported as a refusal they make bruter skip a
+credential that may be the valid one. Return the error. The scanner tries
+such a credential once more at the end of the list and tells the operator
+what stayed untested.
+
+Read the verdict from what the protocol defines for it, a status or reply
+code, and not from the words of a message: those change with the server's
+version and language, and a number looked for in a text turns up in ports and
+addresses too. Check on a real server which answers only the right password
+gets (an expired password, a locked account, a second step) and return `true`
+for them with a `logger.Successf` line saying why the logon still failed.
+
+Three cases have their own way out:
+
+- The service asks nobody for a credential, or only for a kind the module does
+  not send. Return an error that wraps `ErrNothingToTest` and say why with
+  `warnOnce`: the scanner then skips the wordlist on that target and runs the
+  module's checks on it, with `--vulns` or without, so give the module a
+  check that reports the open service. A check gets a handler of its own that
+  asks without a credential; the module's handler with a made-up one cannot
+  tell an open service from an account without a password.
+- The server turns the account down before it looks at the password: locked
+  out, blocked for failed logons. Return an error that wraps
+  `ErrAccountLocked`, with a `warnOnce` line naming the account. The scanner
+  counts the credential as not tested, keeps it out of the checkpoint, does
+  not try it again in the run and does not hold it against the host.
+- The service accepts everything. Nothing to do: the scanner puts a made-up
+  credential to a target that accepts the first one, and reports
+  `[any-credential]` in place of hits.
+
+An account that needs no password at all (the server never asks for one) is
+reported once: mark it with `target.FirstTime` and answer its other passwords
+with `false, nil`, or every password of the list becomes a hit.
 
 Other expectations:
 
@@ -238,6 +275,14 @@ expect_only "[example] $addr [admin] [12345678]"
 `expect_only` holds when the run reported exactly the given lines, so a module
 that also "finds" accounts the server does not have fails the script. The
 comment at the top of `tests/lib.sh` lists the other helpers.
+
+One server with one good account is the easy half. Passwords get lost in the
+states around it, so start the service in each one the module can meet: set
+up to ask for no credential, with an account that has no password, with an
+account that is disabled or has to change its password, and with a lockout
+after a few wrong passwords (run with `-c 1` so that the order is the
+list's). `expect_said` and `expect_not_said` check what the console told the
+operator, such as the count of what was not tested.
 
 These are not run by CI (they need Docker) but they are how a reviewer
 verifies the module actually works, and they find what tests against a

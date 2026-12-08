@@ -143,13 +143,42 @@ of a database. It takes a service name (`XEPDB1`, `ORCL.corp.local`) or a SID;
 ask for it, or take it from a SID-guessing tool. A default Oracle profile
 locks an account for a day after ten failed logons, so keep the password list
 per account below that. A locked account answers every password alike; bruter
-says so once and moves on.
+says so once and counts what it could not test at the end of the run.
 
 ## Reading the output
 
 A successful login is reported as `[module] host:port [username] [password]`. With `-j` each
 hit is one JSON object. `--vulns` findings name the check that fired
-(`null-session`, `anonymous-bind`, `no-auth`, …).
+(`null-session`, `anonymous-bind`, `no-auth`, …). A target that asks for no
+credential at all gets those checks in any run, so a `[no-auth]` or
+`[no-password]` line can turn up without `--vulns`: it is why the wordlist
+was not run there.
+
+Four kinds of line need reading with care:
+
+- `[any-credential] host:port [] []` — the server accepted a username and
+  password that were made up for the check. It checks none (authentication
+  switched off, or a honeypot), so nothing else is tried on it and no pair is
+  reported. That it is open is the finding.
+- `[+] ... password is correct, but ...` next to a hit — the server said so to
+  the right password only (expired, must change, account disabled, no right
+  to connect). The credential is real; the account may not log on as it is.
+- `[+] ... is let in without a password` / `registers without a credential` —
+  the account has no password. It is reported once, with the password that
+  happened to be on trial.
+- `[-] host:port: N credential(s) got no answer and were not tested` at the
+  end — those attempts ended in errors twice. They are **not** known to be
+  wrong. Rerun with `--resume FILE` (the checkpoint holds only what was
+  answered), with fewer threads if the server was turning connections away.
+- `[-] host:port: N credential(s) were not tested: the server turned the
+  account down before it looked at a password` — the account was locked out,
+  blocked or (at a KDC) disabled or expired when they were tried. They are
+  **not** known to be wrong either, and `--resume FILE` tries them again once
+  the lock is over. A line like `no answer to the check(s) no-auth` says the
+  same of a `--vulns` check.
+
+A `[-]` line saying a server "asks for no credential", "blocks this host" or
+"locks an account" explains why a wordlist found nothing there; pass it on.
 
 Treat recovered credentials as sensitive: report them to your human partner,
 do not paste them into anything that leaves the engagement, and do not reuse
