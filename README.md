@@ -97,6 +97,17 @@ directory or default database, an SSH server that wants a key or a code
 after the password. Where the server says so to the right password only,
 bruter reports the credential and prints the reason next to it.
 
+`winrm`, like `http-basic`, `couchdb`, `elasticsearch`, `influxdb` and `svn`,
+sends HTTP Basic credentials. A server that asks for Negotiate, NTLM or a
+token instead has not looked at them, and answers the right password like any
+other: bruter says so once and tries nothing on it. Windows Remote Management
+takes Basic only where that has been switched on, and then for local accounts
+only, so a domain account's right password is refused there.
+
+A plain run opens with the module's default credential, which for `smb`,
+`rdp` and `winrm` is the built-in Administrator: one failed logon on that
+account for every host. `--spray` opens with a name that does not exist.
+
 A locked account is the opposite case: the server turns it down before it
 looks at the password, the right one as much as any. MySQL, Oracle, SQL
 Server, Vault, a Windows or Samba logon and a KDC all do. Those passwords are

@@ -158,6 +158,16 @@ func (p httpProbe) try(ctx context.Context, dialer *utils.ProxyAwareDialer, targ
 	switch {
 	case slices.Contains(p.accepted, resp.StatusCode):
 		return true, nil
+	case resp.StatusCode == http.StatusUnauthorized && credential != nil:
+		// The verdict on a Basic credential only where Basic is what the
+		// server asks for. One that asks for another kind of logon has not
+		// looked at the credential and answers the right one the same.
+		if schemes := challengesWithoutBasic(resp.Header.Values("WWW-Authenticate")); len(schemes) > 0 {
+			err := fmt.Errorf("%s: the server asks for %s credentials, and this module sends Basic ones only (%w)", target.Addr(), strings.Join(schemes, ", "), ErrNothingToTest)
+			warnOnce("http-scheme/"+target.Addr(), "%v", err)
+			return false, err
+		}
+		return false, nil
 	case resp.StatusCode == http.StatusUnauthorized, resp.StatusCode == http.StatusForbidden:
 		return false, nil
 	case credential == nil:
@@ -165,4 +175,22 @@ func (p httpProbe) try(ctx context.Context, dialer *utils.ProxyAwareDialer, targ
 	default:
 		return false, fmt.Errorf("unexpected HTTP status: %d", resp.StatusCode)
 	}
+}
+
+// challengesWithoutBasic returns the authentication schemes a 401 asks for,
+// one for each WWW-Authenticate header, if Basic is not among them. It
+// returns nothing for a server that asks for Basic, with or without others,
+// and for one that names no scheme at all.
+func challengesWithoutBasic(challenges []string) []string {
+	var schemes []string
+	for _, challenge := range challenges {
+		scheme, _, _ := strings.Cut(strings.TrimSpace(challenge), " ")
+		if strings.EqualFold(scheme, "Basic") {
+			return nil
+		}
+		if scheme != "" {
+			schemes = append(schemes, scheme)
+		}
+	}
+	return schemes
 }

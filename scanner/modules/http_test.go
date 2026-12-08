@@ -40,6 +40,8 @@ type httpStub struct {
 	server *httptest.Server
 	status int
 	body   string
+	// challenges are sent as WWW-Authenticate headers, one each.
+	challenges []string
 
 	mu   sync.Mutex
 	last seen
@@ -61,6 +63,9 @@ func newHTTPStub(t *testing.T, useTLS bool, status int, body string) *httpStub {
 		}
 		stub.mu.Unlock()
 
+		for _, challenge := range stub.challenges {
+			w.Header().Add("WWW-Authenticate", challenge)
+		}
 		w.WriteHeader(stub.status)
 		_, _ = io.WriteString(w, stub.body)
 	})
@@ -166,6 +171,64 @@ func TestStatusModulesSendTheirRequestAndReadTheStatus(t *testing.T) {
 				}
 				if got := stub.request(); got != want {
 					t.Errorf("request:\n got %+v\nwant %+v", got, want)
+				}
+			})
+		}
+	}
+}
+
+// TestStatusModulesTellARefusalFromAServerThatTakesAnotherKindOfLogon: a 401
+// is the server's verdict on a Basic credential only where Basic is what it
+// asks for. One that asks for Negotiate, NTLM or a token has not looked at
+// the credential, and answers the right one the same: Windows Remote
+// Management does, unless it is set up otherwise.
+func TestStatusModulesTellARefusalFromAServerThatTakesAnotherKindOfLogon(t *testing.T) {
+	cases := []struct {
+		name       string
+		challenges []string
+		asksFor    string // what the console names, "" where the 401 is a refusal
+	}{
+		{"Basic asked for", []string{`Basic realm="WSMAN"`}, ""},
+		{"Basic among others", []string{"Negotiate", "Kerberos", `Basic realm="WSMAN"`}, ""},
+		{"basic in another case", []string{`BASIC realm="x"`}, ""},
+		{"no challenge at all", nil, ""},
+		{"Negotiate and Kerberos only", []string{"Negotiate", "Kerberos"}, "Negotiate, Kerberos"},
+		{"NTLM only", []string{"NTLM"}, "NTLM"},
+		{"Digest only", []string{`Digest realm="intranet", nonce="abc123"`}, "Digest"},
+		{"a token", []string{`Bearer realm="api"`}, "Bearer"},
+	}
+
+	for _, module := range statusModules {
+		if !module.authenticated {
+			continue
+		}
+		for _, tc := range cases {
+			t.Run(module.name+"/"+tc.name, func(t *testing.T) {
+				warned.Clear()
+				log := captureLog(t)
+				stub := newHTTPStub(t, false, 401, "")
+				stub.challenges = tc.challenges
+				target := stub.target(t, "intranet.example:"+stub.port(), false)
+
+				var ok bool
+				var err error
+				for range 2 {
+					ok, err = module.handler(context.Background(), testDialer(t), 2*time.Second, target,
+						&Credential{Username: "alice", Password: "s3cret"})
+				}
+
+				if tc.asksFor == "" {
+					if ok || err != nil || log.Len() != 0 {
+						t.Errorf("handler returned (%v, %v) and the console says %q, want a refusal and nothing said", ok, err, log)
+					}
+					return
+				}
+				if ok || !errors.Is(err, ErrNothingToTest) {
+					t.Errorf("handler returned (%v, %v), want an error that says there is nothing to test", ok, err)
+				}
+				want := "the server asks for " + tc.asksFor + " credentials"
+				if got := strings.Count(log.String(), want); got != 1 {
+					t.Errorf("the console says %q %d time(s), want once: %q", want, got, log)
 				}
 			})
 		}
