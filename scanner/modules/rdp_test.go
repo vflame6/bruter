@@ -844,7 +844,12 @@ func TestRefusedByClosingRecognisesHowServersHangUp(t *testing.T) {
 		{"connection reset", &net.OpError{Op: "read", Err: syscall.ECONNRESET}, true},
 		{"connection reset, as Windows numbers it", &net.OpError{Op: "read", Err: syscall.Errno(10054)}, true},
 		{"TLS alert access_denied", remoteAlert("tls: access denied"), true},
-		{"another TLS alert", remoteAlert("tls: internal error"), false},
+		// What Windows Server 2019 sends for a name it does not know when
+		// its Guest account is enabled: NTLM lets the name in as a guest,
+		// and the proof the client made with the password it has does not
+		// verify.
+		{"TLS alert internal_error", remoteAlert("tls: internal error"), true},
+		{"another TLS alert", remoteAlert("tls: handshake failure"), false},
 		{"timeout", timeout, false},
 	}
 	for _, tc := range cases {

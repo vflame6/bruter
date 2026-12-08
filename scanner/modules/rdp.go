@@ -307,8 +307,11 @@ func tlsSubjectPublicKey(conn *tls.Conn) ([]byte, error) {
 
 // refusedByClosing reports whether a read failed in one of the ways a server
 // ends a connection to turn a logon down: closing it, resetting it, or sending
-// the TLS alert access_denied, which is what Windows versions without CredSSP
-// status codes do.
+// a TLS alert. access_denied is what Windows versions without CredSSP status
+// codes send. internal_error is what Windows Server 2019 sends for a name it
+// does not know while its Guest account is enabled: NTLM lets such a name in
+// as a guest, and the proof the client made with its own password does not
+// verify.
 func refusedByClosing(err error) bool {
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
@@ -324,5 +327,5 @@ func refusedByClosing(err error) bool {
 
 	// crypto/tls reports an alert from the peer as a "remote error".
 	var opErr *net.OpError
-	return errors.As(err, &opErr) && opErr.Op == "remote error" && strings.Contains(opErr.Err.Error(), "access denied")
+	return errors.As(err, &opErr) && opErr.Op == "remote error" && utils.ContainsAny(opErr.Err.Error(), "access denied", "internal error")
 }
