@@ -23,7 +23,7 @@ func SSHHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout tim
 // the port is not SSH or the server drops a client it is holding off for
 // earlier failures.
 func sshAuthHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential, auth ssh.AuthMethod) (bool, error) {
-	return sshLogon(ctx, dialer, timeout, target, credential.Username, auth, func(err error) bool {
+	return sshLogon(ctx, dialer, timeout, target, credential.Username, auth, "password is correct", func(err error) bool {
 		refused, unavailable := sshPasswordFailure(err)
 		if unavailable {
 			logger.Infof("SSH server %s:%d does not support password authentication", target.IP, target.Port)
@@ -37,7 +37,13 @@ func sshAuthHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout
 // that cannot be made is an error. A handshake that fails is put to refused,
 // the calling module's test for the server having turned the credential down;
 // any other failed handshake is returned as the error it is.
-func sshLogon(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, username string, auth ssh.AuthMethod, refused func(error) bool) (bool, error) {
+//
+// A server set up for a logon in more than one step answers the credential
+// it accepts with "partial success" and the methods it wants next (RFC 4252,
+// 5.1), which this client does not have. The handshake fails then, and the
+// credential was the right one: it is reported, and the console says, in the
+// words of accepted ("password is correct"), what it does not do alone.
+func sshLogon(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, username string, auth ssh.AuthMethod, accepted string, refused func(error) bool) (bool, error) {
 	addr := target.Addr()
 
 	supported := ssh.SupportedAlgorithms()
@@ -56,6 +62,15 @@ func sshLogon(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.
 		HostKeyAlgorithms: append(supported.HostKeys, insecure.HostKeys...),
 	}
 
+	// The library asks before each step which method to take next, and says
+	// what the server has made of the ones before. It is left to choose for
+	// itself; what it says is kept.
+	var passed, wanted []string
+	config.AuthCallback = func(state *ssh.ClientAuthContext) (ssh.AuthMethod, error) {
+		passed, wanted = state.PartialSuccessMethods, state.AllowedMethods
+		return nil, nil
+	}
+
 	// SSH is always encrypted, so we don't check for target.Encryption here
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
@@ -69,6 +84,10 @@ func sshLogon(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.
 	sshConn, _, _, err := ssh.NewClientConn(conn, addr, config)
 	if err != nil {
 		_ = conn.Close()
+		if len(passed) > 0 {
+			logger.Successf("%s: %s's %s, but the server asks for a further step after it (%s)", addr, username, accepted, strings.Join(wanted, ", "))
+			return true, nil
+		}
 		if refused(err) {
 			return false, nil
 		}

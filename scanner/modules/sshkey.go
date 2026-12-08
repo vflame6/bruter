@@ -37,7 +37,7 @@ func SSHKeyHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout 
 		}
 	}
 
-	return sshLogon(ctx, dialer, timeout, target, credential.Username, ssh.PublicKeys(signer), sshKeyRefused)
+	return sshLogon(ctx, dialer, timeout, target, credential.Username, ssh.PublicKeys(signer), "key is accepted", sshKeyRefused)
 }
 
 // sshKeyRefused reports whether a failed handshake is the server turning the

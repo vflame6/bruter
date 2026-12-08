@@ -162,7 +162,8 @@ Four kinds of line need reading with care:
   reported. That it is open is the finding.
 - `[+] ... password is correct, but ...` next to a hit — the server said so to
   the right password only (expired, must change, account disabled, no right
-  to connect). The credential is real; the account may not log on as it is.
+  to connect, a further logon step asked for). The credential is real; the
+  account may not log on as it is, or not with this alone.
 - `[+] ... is let in without a password` / `registers without a credential` —
   the account has no password. It is reported once, with the password that
   happened to be on trial.

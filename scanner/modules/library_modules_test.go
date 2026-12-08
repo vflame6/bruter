@@ -142,6 +142,10 @@ type fakeSSH struct {
 	maxAuthTries int
 	// acceptPassword, when set, decides in place of the account's password.
 	acceptPassword func(user, password string) bool
+	// thenAsksFor, when set, is a second step the server asks for once the
+	// first has succeeded: "keyboard-interactive", "publickey" or "password".
+	// Nothing gets through that one.
+	thenAsksFor string
 	// algorithms, where set, are all the server knows of their kind.
 	algorithms ssh.Config
 
@@ -194,7 +198,7 @@ func (f *fakeSSH) serve(raw net.Conn) {
 			if !ok {
 				return nil, errors.New("wrong password")
 			}
-			return nil, nil
+			return nil, f.secondStep()
 		}
 	}
 	if !f.noKeys {
@@ -203,7 +207,7 @@ func (f *fakeSSH) serve(raw net.Conn) {
 			if conn.User() != "alice" || f.authorized == nil || !bytes.Equal(key.Marshal(), f.authorized.Marshal()) {
 				return nil, errors.New("not this account's key")
 			}
-			return nil, nil
+			return nil, f.secondStep()
 		}
 	}
 
@@ -218,6 +222,28 @@ func (f *fakeSSH) serve(raw net.Conn) {
 		}
 	}()
 	_ = conn.Wait()
+}
+
+// secondStep is what a first step that succeeded is answered with: nil where
+// the logon is complete with it, and otherwise the "partial success" of RFC
+// 4252, 5.1 with the method the server wants next.
+func (f *fakeSSH) secondStep() error {
+	no := errors.New("not let through the second step")
+	switch f.thenAsksFor {
+	case "keyboard-interactive":
+		return &ssh.PartialSuccessError{Next: ssh.ServerAuthCallbacks{
+			KeyboardInteractiveCallback: func(ssh.ConnMetadata, ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) { return nil, no },
+		}}
+	case "publickey":
+		return &ssh.PartialSuccessError{Next: ssh.ServerAuthCallbacks{
+			PublicKeyCallback: func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) { return nil, no },
+		}}
+	case "password":
+		return &ssh.PartialSuccessError{Next: ssh.ServerAuthCallbacks{
+			PasswordCallback: func(ssh.ConnMetadata, []byte) (*ssh.Permissions, error) { return nil, no },
+		}}
+	}
+	return nil
 }
 
 // sshDisconnects is a server that greets as SSH and then sends
@@ -285,6 +311,54 @@ func TestSSHHandlerLogsOnWithThePassword(t *testing.T) {
 	}
 }
 
+// TestSSHModulesReportACredentialTheServerAcceptedBeforeAFurtherStep: a server
+// set up for a logon in two steps answers the right password, or the right
+// key, with "partial success" and the method it wants next; a wrong one gets
+// the failure of any other server. The credential is right, and that is the
+// finding. The console says that it does not open the account by itself.
+func TestSSHModulesReportACredentialTheServerAcceptedBeforeAFurtherStep(t *testing.T) {
+	key, other := newSSHKey(t), newSSHKey(t)
+	cases := []struct {
+		name        string
+		handler     ModuleHandler
+		thenAsksFor string
+		right       string // the credential's secret: a password, or the path of a key
+		wrong       string
+		says        string
+	}{
+		{"password, then a code", SSHHandler, "keyboard-interactive", "Autumn2026!", "Winter2026!",
+			"alice's password is correct, but the server asks for a further step after it (keyboard-interactive)"},
+		{"password, then a key", SSHHandler, "publickey", "Autumn2026!", "Winter2026!",
+			"alice's password is correct, but the server asks for a further step after it (publickey)"},
+		{"key, then a password", SSHKeyHandler, "password", writeKeyFile(t, key.pem), writeKeyFile(t, other.pem),
+			"alice's key is accepted, but the server asks for a further step after it (password)"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			log := captureLog(t)
+			server := newFakeSSH(t, key.public)
+			server.thenAsksFor = tc.thenAsksFor
+			target := startServer(t, server.serve)
+
+			if got := outcomeOf(attempt(t, tc.handler, target, "alice", tc.right)); got != accepted {
+				t.Errorf("the right credential: handler returned %v, want %v", got, accepted)
+			}
+			if !strings.Contains(log.String(), tc.says) {
+				t.Errorf("the console says %q, want it to hold %q", log, tc.says)
+			}
+
+			log.Reset()
+			if got := outcomeOf(attempt(t, tc.handler, target, "alice", tc.wrong)); got != refused {
+				t.Errorf("a wrong credential: handler returned %v, want %v", got, refused)
+			}
+			if log.Len() != 0 {
+				t.Errorf("the console says %q of a wrong credential, want nothing", log)
+			}
+		})
+	}
+}
+
 // TestSSHHoleHandlerOffersThePasswordTwiceOnOneConnection: the check needs the
 // second attempt to arrive on the connection the first one primed, so it
 // cannot be two runs of the password handler.
@@ -320,6 +394,16 @@ func TestSSHHoleHandlerOffersThePasswordTwiceOnOneConnection(t *testing.T) {
 			}
 		})
 	}
+}
+
+// writeKeyFile puts a private key into a file of its own and returns the path.
+func writeKeyFile(t *testing.T, pem string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "id_ed25519")
+	if err := os.WriteFile(path, []byte(pem), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 func TestSSHKeyHandlerLogsOnWithTheKey(t *testing.T) {

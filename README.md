@@ -93,9 +93,9 @@ database other than `postgres`.
 Several servers answer the right password of an account that may not log on
 with something other than a logon: an expired or must-change password, a
 disabled account, a role without the right to connect, a missing home
-directory or default database. Where the server says so to the right
-password only, bruter reports the credential and prints the reason next to
-it.
+directory or default database, an SSH server that wants a key or a code
+after the password. Where the server says so to the right password only,
+bruter reports the credential and prints the reason next to it.
 
 A locked account is the opposite case: the server turns it down before it
 looks at the password, the right one as much as any. MySQL, Oracle, SQL
