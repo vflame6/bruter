@@ -1374,10 +1374,10 @@ func TestNeo4jHandlersDoNotConnectOnceTheRunIsCancelled(t *testing.T) {
 // the handlers start, which carries the scanner's TLS settings: they allow
 // versions down to TLS 1.0, and the driver's own do not.
 //
-// What follows the handshake is pinned as-is, and looks like a bug. The
-// scanner's settings also say not to verify certificates, but the "bolt+s"
-// scheme makes the driver verify them regardless. A server with a self-signed
-// certificate, like this one, is never sent a logon.
+// The scanner's settings also say not to verify certificates. The handlers
+// use the "bolt+ssc" scheme for that: with "bolt+s" the driver verifies them
+// regardless, and a server with a self-signed certificate, like this one, is
+// never sent a logon.
 func TestNeo4jHandlersOpenWithTLSToAnEncryptedTarget(t *testing.T) {
 	certificate := newFakeNLA(t).certificate
 

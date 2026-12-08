@@ -123,7 +123,9 @@ the retry budget and makes `bruter` give up on a perfectly reachable host after
 Other expectations:
 
 - Respect `ctx` cancellation — the handler must return promptly on Ctrl+C.
-- Set a deadline from `timeout` on every connection.
+- Set a deadline from `timeout` on every connection. A registered handler
+  that waits forever on a host which accepts the connection and never answers
+  fails `TestEveryHandlerGivesUpOnASilentServer`.
 - One connection per attempt, closed with `defer`; no package-level state.
 - Handlers run concurrently on the same `*Target`. Use `target.SetExtra` /
   `target.GetExtra` for data discovered during probing, never a bare field.
