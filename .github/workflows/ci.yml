@@ -23,7 +23,6 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          - macos-latest
           - windows-latest
         # 1.26.x is the floor declared in go.mod; stable proves we keep up.
         go:

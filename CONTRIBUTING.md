@@ -34,7 +34,7 @@ golangci-lint run ./...     # config in .golangci.yml
 
 CI additionally runs `go test -race ./...`, `govulncheck`, and
 `goreleaser check --config .github/goreleaser.yaml`. It builds and tests on
-Linux, macOS and Windows against the Go floor and current stable.
+Linux and Windows against the Go floor and current stable.
 
 ## Repository layout
 
