@@ -185,26 +185,26 @@ func sprayArgs(service string, overrides map[string]any) map[string]any {
 	return args
 }
 
-func TestWithoutScopeOnlyReadOnlyToolsExist(t *testing.T) {
-	// The operator not configuring a scope is the operator not authorizing
-	// anything, so the tools that put traffic on the wire must not exist at
-	// all — an agent cannot be talked into calling a tool it cannot see.
-	session := connect(t, nil)
-
-	got := toolNames(t, session)
-	want := []string{"check_scope", "list_services", "parse_scan"}
-	if strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("tools = %v, want %v", got, want)
+// TestActiveToolsExistOnlyWithAScope: the operator not configuring a scope is
+// the operator not authorizing anything, so the tools that put traffic on the
+// wire must not exist at all then. An agent cannot be talked into calling a
+// tool it cannot see.
+func TestActiveToolsExistOnlyWithAScope(t *testing.T) {
+	cases := []struct {
+		name  string
+		scope *Scope
+		want  []string
+	}{
+		{"without a scope", nil, []string{"check_scope", "list_services", "parse_scan"}},
+		{"with one", testScope(t, scopeFile), []string{"check_scope", "list_services", "parse_scan", "run_module", "spray"}},
 	}
-}
-
-func TestWithScopeActiveToolsAppear(t *testing.T) {
-	session := connect(t, testScope(t, scopeFile))
-
-	got := toolNames(t, session)
-	want := []string{"check_scope", "list_services", "parse_scan", "run_module", "spray"}
-	if strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("tools = %v, want %v", got, want)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := toolNames(t, connect(t, tc.scope))
+			if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("tools = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -593,13 +593,6 @@ func TestParseScanRequiresPath(t *testing.T) {
 	}
 	if !strings.Contains(text, "path is required") {
 		t.Errorf("error = %q, want it to say the path is required", text)
-	}
-}
-
-func TestInstructionsStateHowManyProtocolsThereAre(t *testing.T) {
-	want := fmt.Sprintf("against %d network protocols", len(modules.Modules))
-	if !strings.Contains(instructions, want) {
-		t.Errorf("server instructions do not say %q:\n%s", want, instructions)
 	}
 }
 

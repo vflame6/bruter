@@ -777,6 +777,19 @@ func TestPipelineStopOnSuccessEndsTheTargetAtTheFirstHit(t *testing.T) {
 			},
 			wantFound: found{"svc", "admin", "admin"},
 		},
+		{
+			name: "wordlist",
+			hit:  call{"module", "alice", "p1"},
+			wantCalls: []call{
+				probeCall,
+				{"no-auth", "", ""}, {"no-auth", "guest", ""}, {"no-auth", "anon", "anon"},
+				{"backdoor", "x", "y"},
+				{"module", "admin", "admin"}, {"module", "admin", "1234"},
+				// The rest of the list, bob and the second password, is left.
+				{"module", "carol", "c1"}, {"module", "alice", "p1"},
+			},
+			wantFound: found{"svc", "alice", "p1"},
+		},
 	}
 
 	for _, flag := range []string{"per host", "global"} {

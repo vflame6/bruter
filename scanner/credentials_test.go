@@ -203,57 +203,62 @@ func TestCredentialPairsCountsTheMatrixPlusComboPairs(t *testing.T) {
 	}
 }
 
-// A protocol with no user names (a VNC password, an SNMP community string)
-// ignores the username, so each password is worth exactly one attempt however
-// many usernames were loaded.
-func TestCollapseCredentialsForAPasswordOnlyModule(t *testing.T) {
-	opts := &Options{
-		UsernameList: []string{"root", "admin"},
-		PasswordList: []string{"p1", "p2", "p1"},
-		ComboList:    []modules.Credential{pair("svc", "p3"), pair("ops", "p2")},
+// TestCollapseCredentials: a module reads the username, the password or
+// both. A protocol with no user names (a VNC password, an SNMP community
+// string) ignores the username, so each password is worth exactly one
+// attempt however many usernames were loaded; a module that is given no
+// password is the same the other way round.
+func TestCollapseCredentials(t *testing.T) {
+	cases := []struct {
+		name          string
+		module        modules.Module
+		users         []string
+		passwords     []string
+		combos        []modules.Credential
+		wantUsers     []string
+		wantPasswords []string
+		wantCombos    []modules.Credential // nil: folded into the lists
+	}{
+		{
+			name:      "a password-only module",
+			module:    modules.Module{PasswordOnly: true},
+			users:     []string{"root", "admin"},
+			passwords: []string{"p1", "p2", "p1"},
+			combos:    []modules.Credential{pair("svc", "p3"), pair("ops", "p2")},
+			wantUsers: []string{""}, wantPasswords: []string{"p1", "p2", "p3"},
+		},
+		{
+			name:      "a username-only module",
+			module:    modules.Module{UsernameOnly: true},
+			users:     []string{"alice", "bob", "alice"},
+			passwords: []string{"p1", "p2"},
+			combos:    []modules.Credential{pair("carol", "p3"), pair("bob", "p4")},
+			wantUsers: []string{"alice", "bob", "carol"}, wantPasswords: []string{""},
+		},
+		{
+			name:      "a module that reads both is left alone",
+			users:     []string{"root", "root"},
+			passwords: []string{"p1"},
+			combos:    []modules.Credential{pair("svc", "p3")},
+			wantUsers: []string{"root", "root"}, wantPasswords: []string{"p1"},
+			wantCombos: []modules.Credential{pair("svc", "p3")},
+		},
 	}
-	collapseCredentials(opts, &modules.Module{PasswordOnly: true})
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := &Options{UsernameList: tc.users, PasswordList: tc.passwords, ComboList: tc.combos}
+			collapseCredentials(opts, &tc.module)
 
-	if want := []string{""}; !reflect.DeepEqual(opts.UsernameList, want) {
-		t.Errorf("usernames = %q, want one empty username", opts.UsernameList)
-	}
-	if want := []string{"p1", "p2", "p3"}; !reflect.DeepEqual(opts.PasswordList, want) {
-		t.Errorf("passwords = %q, want %q", opts.PasswordList, want)
-	}
-	if opts.ComboList != nil {
-		t.Errorf("combo pairs = %+v, want none: their passwords were folded into the list", opts.ComboList)
-	}
-}
-
-func TestCollapseCredentialsForAnEnumerationModule(t *testing.T) {
-	opts := &Options{
-		UsernameList: []string{"alice", "bob", "alice"},
-		PasswordList: []string{"p1", "p2"},
-		ComboList:    []modules.Credential{pair("carol", "p3"), pair("bob", "p4")},
-	}
-	collapseCredentials(opts, &modules.Module{UsernameOnly: true})
-
-	if want := []string{"alice", "bob", "carol"}; !reflect.DeepEqual(opts.UsernameList, want) {
-		t.Errorf("usernames = %q, want %q", opts.UsernameList, want)
-	}
-	if want := []string{""}; !reflect.DeepEqual(opts.PasswordList, want) {
-		t.Errorf("passwords = %q, want one empty password", opts.PasswordList)
-	}
-	if opts.ComboList != nil {
-		t.Errorf("combo pairs = %+v, want none", opts.ComboList)
-	}
-}
-
-func TestCollapseCredentialsLeavesOrdinaryModulesAlone(t *testing.T) {
-	opts := &Options{
-		UsernameList: []string{"root", "root"},
-		PasswordList: []string{"p1"},
-		ComboList:    []modules.Credential{pair("svc", "p3")},
-	}
-	collapseCredentials(opts, &modules.Module{})
-
-	if len(opts.UsernameList) != 2 || len(opts.PasswordList) != 1 || len(opts.ComboList) != 1 {
-		t.Errorf("credentials were changed for a module that uses both fields: %+v", opts)
+			if !reflect.DeepEqual(opts.UsernameList, tc.wantUsers) {
+				t.Errorf("usernames = %q, want %q", opts.UsernameList, tc.wantUsers)
+			}
+			if !reflect.DeepEqual(opts.PasswordList, tc.wantPasswords) {
+				t.Errorf("passwords = %q, want %q", opts.PasswordList, tc.wantPasswords)
+			}
+			if !reflect.DeepEqual(opts.ComboList, tc.wantCombos) {
+				t.Errorf("combo pairs = %+v, want %+v", opts.ComboList, tc.wantCombos)
+			}
+		})
 	}
 }
 

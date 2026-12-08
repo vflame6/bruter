@@ -233,62 +233,42 @@ func TestThreadHandlerSkipsCheckpointedCredentials(t *testing.T) {
 	}
 }
 
-func TestThreadHandlerRecordsEvaluatedCredentials(t *testing.T) {
-	store, err := OpenStateStore(tempCheckpoint(t))
-	if err != nil {
-		t.Fatalf("OpenStateStore: %v", err)
+// TestThreadHandlerCheckpointsWhatWasAnswered: a pair the service answered is
+// settled, and a resumed run skips it. One whose attempt ended in an error
+// was never tested; resuming has to try it again.
+func TestThreadHandlerCheckpointsWhatWasAnswered(t *testing.T) {
+	cases := []struct {
+		name     string
+		handler  modules.ModuleHandler
+		wantDone bool
+	}{
+		{"a refused pair", mockHandler("nobody", "nothing"), true},
+		{"an attempt that got no answer", errorHandler(), false},
 	}
-	defer func() { _ = store.Close() }()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := OpenStateStore(tempCheckpoint(t))
+			if err != nil {
+				t.Fatalf("OpenStateStore: %v", err)
+			}
+			defer func() { _ = store.Close() }()
 
-	s := newTestScanner(&Options{
-		Threads: 1,
-		Command: "ssh",
-		State:   store,
-	})
+			s := newTestScanner(&Options{Threads: 1, Command: "ssh", State: store})
+			target := newTestTarget("127.0.0.1", 22)
 
-	target := newTestTarget("127.0.0.1", 22)
-	creds := make(chan *modules.Credential, 2)
-	creds <- &modules.Credential{Username: "root", Password: "p1"}
-	close(creds)
+			creds := make(chan *modules.Credential, 2)
+			creds <- &modules.Credential{Username: "root", Password: "p1"}
+			close(creds)
 
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go s.ThreadHandler(context.Background(), &wg, creds, mockHandler("nobody", "nothing"), target)
-	wg.Wait()
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go s.ThreadHandler(context.Background(), &wg, creds, tc.handler, target)
+			wg.Wait()
 
-	if !store.Done("127.0.0.1", "ssh", "root", "p1") {
-		t.Error("an evaluated pair was not written to the checkpoint")
-	}
-}
-
-func TestThreadHandlerDoesNotRecordErroredAttempts(t *testing.T) {
-	store, err := OpenStateStore(tempCheckpoint(t))
-	if err != nil {
-		t.Fatalf("OpenStateStore: %v", err)
-	}
-	defer func() { _ = store.Close() }()
-
-	s := newTestScanner(&Options{
-		Threads: 1,
-		Command: "ssh",
-		Retries: 0,
-		State:   store,
-	})
-
-	target := newTestTarget("127.0.0.1", 22)
-	creds := make(chan *modules.Credential, 2)
-	creds <- &modules.Credential{Username: "root", Password: "p1"}
-	close(creds)
-
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go s.ThreadHandler(context.Background(), &wg, creds, errorHandler(), target)
-	wg.Wait()
-
-	// The connection failed, so the credential was never actually tested;
-	// resuming has to try it again.
-	if store.Done("127.0.0.1", "ssh", "root", "p1") {
-		t.Error("a failed connection was checkpointed, so resume would skip an untested credential")
+			if got := store.Done("127.0.0.1", "ssh", "root", "p1"); got != tc.wantDone {
+				t.Errorf("the checkpoint holds the pair: %v, want %v", got, tc.wantDone)
+			}
+		})
 	}
 }
 

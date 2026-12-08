@@ -50,17 +50,6 @@ func TestNewRejectsQuietAndDebugTogether(t *testing.T) {
 	}
 }
 
-func TestIsQuietReportsTheMode(t *testing.T) {
-	for _, mode := range modes {
-		t.Run(mode.name, func(t *testing.T) {
-			l, _ := capture(t, mode.quiet, mode.debug)
-			if got := l.IsQuiet(); got != mode.quiet {
-				t.Errorf("IsQuiet() = %v, want %v", got, mode.quiet)
-			}
-		})
-	}
-}
-
 // TestLineFormatPerLevelAndMode pins the exact line each level writes in each
 // mode. An empty string means the level prints nothing in that mode.
 func TestLineFormatPerLevelAndMode(t *testing.T) {

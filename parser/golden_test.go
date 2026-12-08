@@ -42,6 +42,16 @@ func TestDetectFormatGolden(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("a file that is none of them", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "notes.txt")
+		if err := os.WriteFile(path, []byte("nothing here\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := DetectFormat(path); err != nil || got != FormatUnknown {
+			t.Errorf("DetectFormat = (%d, %v), want the unknown format and no error", got, err)
+		}
+	})
 }
 
 func TestParseFileGolden(t *testing.T) {

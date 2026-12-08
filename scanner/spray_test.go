@@ -171,15 +171,13 @@ func TestUserBudgetConcurrentReserveRespectsCap(t *testing.T) {
 
 func TestJitterOffsetWithinBounds(t *testing.T) {
 	const jitter = 5 * time.Minute
-	for i := 0; i < 500; i++ {
+	for range 500 {
 		got := jitterOffset(jitter)
 		if got < -jitter || got > jitter {
 			t.Fatalf("jitterOffset = %s, outside +/-%s", got, jitter)
 		}
 	}
-}
 
-func TestJitterOffsetZero(t *testing.T) {
 	if got := jitterOffset(0); got != 0 {
 		t.Fatalf("jitterOffset(0) = %s, want 0", got)
 	}
