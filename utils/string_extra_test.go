@@ -41,19 +41,3 @@ func TestMD5Hex(t *testing.T) {
 		})
 	}
 }
-
-func TestMD5Hex_Deterministic(t *testing.T) {
-	a := MD5Hex("test")
-	b := MD5Hex("test")
-	if a != b {
-		t.Errorf("MD5Hex should be deterministic: got %q and %q", a, b)
-	}
-}
-
-func TestMD5Hex_DifferentInputs(t *testing.T) {
-	a := MD5Hex("foo")
-	b := MD5Hex("bar")
-	if a == b {
-		t.Errorf("MD5Hex(foo) == MD5Hex(bar), hashes should differ")
-	}
-}

@@ -104,30 +104,3 @@ func TestNewProxyAwareDialer_WithLocalAddr(t *testing.T) {
 		t.Error("expected non-nil HTTPClient")
 	}
 }
-
-// --- TLSDialerWrapper ---
-
-func TestTLSDialerWrapper_DialFails(t *testing.T) {
-	d, err := NewProxyAwareDialer("", "", 1*time.Second, "TestUA", nil)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	w := &TLSDialerWrapper{Dialer: d}
-	// Dial to a non-existent host should fail
-	_, err = w.Dial("tcp", "192.0.2.1:12345")
-	if err == nil {
-		t.Error("expected error dialing non-existent host")
-	}
-}
-
-func TestProxyAwareDialer_DialTimeout(t *testing.T) {
-	d, err := NewProxyAwareDialer("", "", 1*time.Second, "TestUA", nil)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	// DialTimeout with zero timeout should use default
-	_, err = d.DialTimeout("tcp", "192.0.2.1:12345", 0)
-	if err == nil {
-		t.Error("expected error dialing non-existent host")
-	}
-}

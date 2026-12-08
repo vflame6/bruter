@@ -188,10 +188,9 @@ So that `bruter all -n scan.xml` picks the service up:
 
 ### 5. Update the tests
 
-- `scanner/modules/modules_test.go` holds an explicit list of registered
-  service names. Add yours.
 - `parser/golden_test.go` asserts every `serviceMap` value resolves to a real
-  module, so a typo here fails the build rather than silently dropping targets.
+  module, so a typo there fails the build rather than silently dropping targets.
+  There is nothing to add for it.
 - If you extended a sample scan in `parser/testdata/`, regenerate the expected
   output and **read the diff** before committing it:
 

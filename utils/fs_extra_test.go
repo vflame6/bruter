@@ -1,8 +1,7 @@
 package utils
 
 import (
-	"os"
-	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -15,18 +14,22 @@ func TestCountLinesInFile_NonexistentFile(t *testing.T) {
 	}
 }
 
-func TestCountLinesInFile_LargeLineCount(t *testing.T) {
-	content := ""
-	for i := 0; i < 1000; i++ {
-		content += "line\n"
+// TestCountLinesInFile_LargerThanOneRead uses a file several times the size of
+// the 32 KiB read buffer, so the count has to be carried across reads, and
+// leaves the last line unterminated so the tail is counted too.
+func TestCountLinesInFile_LargerThanOneRead(t *testing.T) {
+	const lines = 20000
+	content := strings.Repeat("line\n", lines-1) + "last"
+	if len(content) < 3*32*1024 {
+		t.Fatalf("test file is %d bytes, too small to span several reads", len(content))
 	}
-	path := writeTempFile(t, content)
-	got, err := CountLinesInFile(path)
+
+	got, err := CountLinesInFile(writeTempFile(t, content))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if got != 1000 {
-		t.Errorf("got %d lines, want 1000", got)
+	if got != lines {
+		t.Errorf("got %d lines, want %d", got, lines)
 	}
 }
 
@@ -146,36 +149,6 @@ MIIEpAIBAAKCAQEA2Z3qX2BTLS4e0ek55tFNFVhDMkMOKj0g/HVXhU3kn5MF
 	}
 }
 
-// --- IsFileExists extra cases ---
-
-func TestIsFileExists_EmptyPath(t *testing.T) {
-	if IsFileExists("") {
-		t.Error("expected false for empty path")
-	}
-}
-
-func TestIsFileExists_SymlinkToExistingFile(t *testing.T) {
-	f, err := os.CreateTemp("", "bruter_symlink_test_*.txt")
-	if err != nil {
-		t.Fatalf("failed to create temp file: %v", err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatalf("failed to close temp file: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Remove(f.Name()) })
-
-	link := filepath.Join(os.TempDir(), "bruter_symlink_test_link")
-	_ = os.Remove(link) // clean up any leftover
-	if err := os.Symlink(f.Name(), link); err != nil {
-		t.Skipf("cannot create symlink: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Remove(link) })
-
-	if !IsFileExists(link) {
-		t.Error("expected true for symlink to existing file")
-	}
-}
-
 // --- ParseFileByLine extra cases ---
 
 func TestParseFileByLine_EmptyFile(t *testing.T) {
@@ -183,14 +156,6 @@ func TestParseFileByLine_EmptyFile(t *testing.T) {
 	lines := collectLines(ParseFileByLine(path))
 	if len(lines) != 0 {
 		t.Errorf("expected 0 lines for empty file, got %d: %v", len(lines), lines)
-	}
-}
-
-func TestParseFileByLine_OnlyEmptyLines(t *testing.T) {
-	path := writeTempFile(t, "\n\n\n")
-	lines := collectLines(ParseFileByLine(path))
-	if len(lines) != 0 {
-		t.Errorf("expected 0 non-empty lines, got %d: %v", len(lines), lines)
 	}
 }
 

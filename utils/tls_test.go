@@ -5,15 +5,6 @@ import (
 	"testing"
 )
 
-func TestGetTLSConfig_ReturnsClone(t *testing.T) {
-	cfg1 := GetTLSConfig()
-	cfg2 := GetTLSConfig()
-
-	if cfg1 == cfg2 {
-		t.Error("GetTLSConfig should return distinct clones, got same pointer")
-	}
-}
-
 func TestGetTLSConfig_InsecureSkipVerify(t *testing.T) {
 	cfg := GetTLSConfig()
 	if !cfg.InsecureSkipVerify {

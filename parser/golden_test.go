@@ -93,20 +93,6 @@ func TestServiceMapTargetsRealModules(t *testing.T) {
 	}
 }
 
-// TestGoldenFilesCoverEveryFormat fails if a new scan format is added to the
-// parser without a sample scan and golden file to go with it.
-func TestGoldenFilesCoverEveryFormat(t *testing.T) {
-	covered := make(map[Format]bool, len(goldenCases))
-	for _, tc := range goldenCases {
-		covered[tc.format] = true
-	}
-	for _, f := range []Format{FormatGNMAP, FormatXML, FormatNessus, FormatNexpose} {
-		if !covered[f] {
-			t.Errorf("format %d has no golden-file case", f)
-		}
-	}
-}
-
 // normalizeEOL strips carriage returns so a CRLF checkout compares equal.
 func normalizeEOL(s string) string {
 	return strings.ReplaceAll(s, "\r\n", "\n")

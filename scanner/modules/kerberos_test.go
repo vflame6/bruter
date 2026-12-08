@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"net"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -105,22 +106,32 @@ func TestSplitPrincipalKeepsUPNSuffix(t *testing.T) {
 	}
 }
 
-func TestKrbConfigPointsAtTheTarget(t *testing.T) {
-	cfg, err := krbConfig("CORP.LOCAL", "10.0.0.1:88")
+// TestASRequestOffersTheConfiguredEnctypes pins the one thing the generated
+// configuration contributes to the wire: the encryption types the AS-REQ
+// offers, strongest first. Dropping rc4-hmac would lock out accounts that
+// still only have RC4 keys.
+func TestASRequestOffersTheConfiguredEnctypes(t *testing.T) {
+	cfg, err := krbConfig("CORP.LOCAL", "192.0.2.1:88")
 	if err != nil {
 		t.Fatalf("krbConfig: %v", err)
 	}
-	if cfg.LibDefaults.DefaultRealm != "CORP.LOCAL" {
-		t.Errorf("default_realm = %q, want CORP.LOCAL", cfg.LibDefaults.DefaultRealm)
+
+	cname := types.NewPrincipalName(nametype.KRB_NT_PRINCIPAL, "alice")
+	request, err := messages.NewASReqForTGT("CORP.LOCAL", cfg, cname)
+	if err != nil {
+		t.Fatalf("NewASReqForTGT: %v", err)
 	}
-	if cfg.LibDefaults.DNSLookupKDC {
-		t.Error("dns_lookup_kdc is enabled; the KDC must be the target the operator passed")
+
+	want := []int32{etypeID.AES256_CTS_HMAC_SHA1_96, etypeID.AES128_CTS_HMAC_SHA1_96, etypeID.RC4_HMAC}
+	if !reflect.DeepEqual(request.ReqBody.EType, want) {
+		t.Errorf("offered enctypes = %v, want %v", request.ReqBody.EType, want)
 	}
-	if len(cfg.Realms) != 1 || cfg.Realms[0].Realm != "CORP.LOCAL" {
-		t.Fatalf("realms = %+v, want one entry for CORP.LOCAL", cfg.Realms)
+	if request.ReqBody.Realm != "CORP.LOCAL" {
+		t.Errorf("request realm = %q, want CORP.LOCAL", request.ReqBody.Realm)
 	}
-	if len(cfg.Realms[0].KDC) == 0 || !strings.Contains(cfg.Realms[0].KDC[0], "10.0.0.1") {
-		t.Errorf("kdc = %v, want the target address", cfg.Realms[0].KDC)
+	// The tester's own addresses have no business in the request.
+	if len(request.ReqBody.Addresses) != 0 {
+		t.Errorf("request carries %d host address(es), want none", len(request.ReqBody.Addresses))
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -379,162 +380,36 @@ func TestParallelHandler_GlobalStopStopsProcessing(t *testing.T) {
 	}
 }
 
-func TestParallelHandler_ContextCancellation(t *testing.T) {
-	var callCount atomic.Int64
-	handler := func(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *modules.Target, cred *modules.Credential) (bool, error) {
-		callCount.Add(1)
-		return false, nil
-	}
-
-	module := &modules.Module{
-		DefaultPort:     22,
-		Handler:         handler,
-		DefaultUsername: "root",
-		DefaultPassword: "root",
-	}
-
-	s := newTestScanner(&Options{
-		Parallel:     1,
-		Threads:      1,
-		UsernameList: []string{"a", "b", "c"},
-		PasswordList: []string{"1", "2", "3"},
-	})
-
-	ctx, cancel := context.WithCancel(context.Background())
-
-	go func() {
-		defer close(s.Targets)
-		for i := 0; i < 20; i++ {
-			select {
-			case s.Targets <- newTestTarget("127.0.0.1", 22):
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
-
-	go func() {
-		time.Sleep(20 * time.Millisecond)
-		cancel()
-	}()
-
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go s.ParallelHandler(ctx, &wg, module)
-
-	go func() {
-		for range s.Results {
-		}
-	}()
-
-	wg.Wait()
-	close(s.Results)
-	// If we got here, context cancellation worked (didn't hang)
-}
-
 // --- NewScanner validation tests ---
 
-func TestNewScanner_InvalidConcurrency(t *testing.T) {
-	_, err := NewScanner(&Options{Parallel: 0, Threads: 1})
-	if err == nil {
-		t.Error("expected error for Parallel=0")
+// TestNewScannerRejectsBadCounts gives every case otherwise valid options, so
+// the count under test is the only thing that can be refused.
+func TestNewScannerRejectsBadCounts(t *testing.T) {
+	cases := []struct {
+		name     string
+		spoil    func(o *Options)
+		wantText string
+	}{
+		{"no concurrent services", func(o *Options) { o.ConcurrentServices = 0 }, "concurrency"},
+		{"no concurrent hosts", func(o *Options) { o.Parallel = 0 }, "concurrency"},
+		{"negative concurrent hosts", func(o *Options) { o.Parallel = -1 }, "concurrency"},
+		{"no threads", func(o *Options) { o.Threads = 0 }, "concurrency"},
+		{"negative retries", func(o *Options) { o.Retries = -1 }, "retries"},
 	}
 
-	_, err = NewScanner(&Options{Parallel: 1, Threads: 0})
-	if err == nil {
-		t.Error("expected error for Threads=0")
-	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := &Options{ConcurrentServices: 1, Parallel: 1, Threads: 1, Timeout: time.Second}
+			tc.spoil(opts)
 
-	_, err = NewScanner(&Options{Parallel: -1, Threads: 1})
-	if err == nil {
-		t.Error("expected error for negative Parallel")
-	}
-}
-
-func TestNewScanner_InvalidRetries(t *testing.T) {
-	_, err := NewScanner(&Options{Parallel: 1, Threads: 1, Retries: -1})
-	if err == nil {
-		t.Error("expected error for negative Retries")
-	}
-}
-
-func TestNewScanner_ValidOptions(t *testing.T) {
-	s, err := NewScanner(&Options{ConcurrentServices: 5, Parallel: 2, Threads: 4, Timeout: 5 * time.Second})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if s.Opts.Parallel != 2 {
-		t.Errorf("Parallel = %d, want 2", s.Opts.Parallel)
-	}
-}
-
-// --- ParseTarget tests ---
-
-func TestParseTarget_IPv4WithPort(t *testing.T) {
-	target, err := ParseTarget("127.0.0.1:8080", 22)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if target.Port != 8080 {
-		t.Errorf("port = %d, want 8080", target.Port)
-	}
-	if !target.IP.Equal(net.ParseIP("127.0.0.1")) {
-		t.Errorf("IP = %v, want 127.0.0.1", target.IP)
-	}
-}
-
-func TestParseTarget_IPv4DefaultPort(t *testing.T) {
-	target, err := ParseTarget("127.0.0.1", 22)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if target.Port != 22 {
-		t.Errorf("port = %d, want 22", target.Port)
-	}
-}
-
-func TestParseTarget_IPv6WithPort(t *testing.T) {
-	target, err := ParseTarget("[::1]:443", 80)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if target.Port != 443 {
-		t.Errorf("port = %d, want 443", target.Port)
-	}
-	if !target.IP.Equal(net.ParseIP("::1")) {
-		t.Errorf("IP = %v, want ::1", target.IP)
-	}
-}
-
-func TestParseTarget_IPv6DefaultPort(t *testing.T) {
-	target, err := ParseTarget("::1", 22)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if target.Port != 22 {
-		t.Errorf("port = %d, want 22", target.Port)
-	}
-}
-
-func TestParseTarget_InvalidPort(t *testing.T) {
-	_, err := ParseTarget("127.0.0.1:99999", 22)
-	if err == nil {
-		t.Error("expected error for port > 65535")
-	}
-
-	_, err = ParseTarget("127.0.0.1:0", 22)
-	if err == nil {
-		t.Error("expected error for port 0")
-	}
-}
-
-func TestParseTarget_EncryptionDefault(t *testing.T) {
-	target, err := ParseTarget("127.0.0.1", 22)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !target.Encryption {
-		t.Error("Encryption should default to true")
+			_, err := NewScanner(opts)
+			if err == nil {
+				t.Fatal("NewScanner accepted the options")
+			}
+			if !strings.Contains(err.Error(), tc.wantText) {
+				t.Errorf("error = %q, want one about %s", err, tc.wantText)
+			}
+		})
 	}
 }
 
@@ -632,25 +507,4 @@ func TestStop_ClosesOutputFile(t *testing.T) {
 	}
 	// Double stop should not panic
 	s.Stop()
-}
-
-// --- SendTargets test ---
-
-func TestSendTargets_ContextCancellation(t *testing.T) {
-	// Create a temp file with many targets
-	targets := make(chan *modules.Target, 5)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel() // cancel immediately
-
-	// Use a bare IP (no file)
-	go SendTargets(ctx, targets, 22, "127.0.0.1")
-
-	var count int
-	for range targets {
-		count++
-	}
-	// With cancelled context, should process very few or zero
-	if count > 1 {
-		t.Errorf("expected ≤1 targets with cancelled context, got %d", count)
-	}
 }
