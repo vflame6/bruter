@@ -79,50 +79,6 @@ data stores and C2 panels as readily as it does SSH.
 
 `bruter -L` lists every module with its default port.
 
-`rsh` and `rlogin` take no password: they test whether the target trusts this
-host for a user. Their servers only answer a client that connects from a source
-port below 1024, so both have to be run as root.
-
-`oracle` needs `--database`: an Oracle listener serves several databases and
-lets nobody log on without naming one, by service name (`XEPDB1`, `ORCL`) or
-by SID. Mind the wordlist length: a default Oracle profile locks an account
-for a day after ten failed logons. `firebird` takes `--database` too, for a
-path or alias, but finds a password without one, and `postgres` for a
-database other than `postgres`.
-
-Several servers answer the right password of an account that may not log on
-with something other than a logon: an expired or must-change password, a
-disabled account, a role without the right to connect, a missing home
-directory or default database, an SSH server that wants a key or a code
-after the password. Where the server says so to the right password only,
-bruter reports the credential and prints the reason next to it.
-
-`winrm`, like `http-basic`, `couchdb`, `elasticsearch`, `influxdb` and `svn`,
-sends HTTP Basic credentials. A server that asks for Negotiate, NTLM or a
-token instead has not looked at them, and answers the right password like any
-other: bruter says so once and tries nothing on it. Windows Remote Management
-takes Basic only where that has been switched on, and then for local accounts
-only, so a domain account's right password is refused there.
-
-A plain run opens with the module's default credential, which for `smb`,
-`rdp` and `winrm` is the built-in Administrator: one failed logon on that
-account for every host. `--spray` opens with a name that does not exist.
-
-An account that needs no password at all is reported once, with the password
-that happened to be on trial, and the console says so: a Telnet login or a
-SIP registrar that never asks one, and a PostgreSQL server set to trust its
-clients, which lets a role in with any password. The role's other passwords
-are not sent.
-
-A locked account is the opposite case: the server turns it down before it
-looks at the password, the right one as much as any. MySQL, Oracle, SQL
-Server, Vault, a Windows or Samba logon and a KDC all do. Those passwords are
-not reported as wrong: the end of the run counts them as not tested, and they
-are left out of the `--resume` checkpoint. Vault locks a user for fifteen
-minutes after five wrong passwords unless it is told otherwise, so against
-Vault a plain wordlist tests five passwords per user; `--spray` with a
-`--delay` to match is the way through a longer list.
-
 ## Usage
 
 ```
