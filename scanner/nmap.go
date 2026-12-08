@@ -2,7 +2,6 @@ package scanner
 
 import (
 	"context"
-	"fmt"
 	"net"
 	"sort"
 	"strconv"
@@ -21,32 +20,27 @@ type hostService struct {
 	target  *modules.Target
 }
 
-// RunNmap parses a scan output file and runs bruter against all discovered
-// services. Hosts are processed in parallel (-C), with up to -N services
-// per host running concurrently, each using -c threads.
-func (s *Scanner) RunNmap(ctx context.Context, nmapFile string) error {
-	targets, err := parser.ParseFile(nmapFile, parser.FormatUnknown)
+// RunNmap parses a scan output file and runs bruter against every service it
+// lists. Hosts are processed in parallel (-C), with up to -N services per host
+// running concurrently, each using -c threads.
+func (s *Scanner) RunNmap(ctx context.Context, scanFile string) error {
+	defer s.Stop()
+
+	targets, err := parser.ParseFile(scanFile, parser.FormatUnknown)
 	if err != nil {
 		return err
 	}
 	if len(targets) == 0 {
-		logger.Infof("no supported services found in %s", nmapFile)
+		logger.Infof("no supported services found in %s", scanFile)
 		return nil
 	}
 
-	return s.runAllMode(ctx, nmapFile, targets)
+	return s.runAllMode(ctx, scanFile, targets)
 }
 
-// RunNmapWithResults is like RunNmap but manages the results goroutine internally.
-func (s *Scanner) RunNmapWithResults(ctx context.Context, nmapFile string) error {
-	return s.runWithResults(ctx, func() error {
-		return s.RunNmap(ctx, nmapFile)
-	})
-}
-
-// runAllMode is the shared implementation for nmap and stdin auto-detect mode.
-// It loads credentials, prints the dashboard, groups targets by host, and
-// processes them with the host-first concurrency model.
+// runAllMode is the shared implementation for scan-file and stdin auto-detect
+// mode. It loads credentials, prints the dashboard, groups targets by host,
+// processes them with the host-first concurrency model, and reports the totals.
 func (s *Scanner) runAllMode(ctx context.Context, source string, targets []parser.Target) error {
 	// Apply service filter if specified
 	if s.Opts.ServiceFilter != "" {
@@ -65,7 +59,6 @@ func (s *Scanner) runAllMode(ctx context.Context, source string, targets []parse
 		}
 		if len(filtered) == 0 {
 			logger.Infof("no targets match service filter: %s", s.Opts.ServiceFilter)
-			close(s.Results)
 			return nil
 		}
 		targets = filtered
@@ -121,15 +114,29 @@ func (s *Scanner) runAllMode(ctx context.Context, source string, targets []parse
 	hostGroups := s.groupByHost(targets)
 	logger.Debugf("scanning %d unique hosts", len(hostGroups))
 
+	// Nothing above can produce a result, so the collector starts here: an
+	// early return must not leave anyone waiting on it.
+	var resultsWg sync.WaitGroup
+	resultsWg.Add(1)
+	go GetResults(s.Results, s.Opts.OutputFile, &resultsWg, s.Successes, s.Opts.JSON)
+
 	// Process hosts in parallel
 	s.runHostGroups(ctx, hostGroups, defaultPasswords, sshkeyPasswords)
+
+	close(s.Results)
+	resultsWg.Wait()
 
 	if progress != nil {
 		progress.Stop()
 		logger.SetProgressClearer(nil)
 	}
 
-	close(s.Results)
+	if ctx.Err() != nil {
+		logger.Infof("Interrupted: %d credential pairs tried, %d successful logins found", s.Attempts.Load(), s.Successes.Load())
+	} else {
+		logger.Infof("Done: %d credential pairs tried, %d successful logins found", s.Attempts.Load(), s.Successes.Load())
+	}
+
 	return nil
 }
 
@@ -321,26 +328,4 @@ func (s *Scanner) groupByHost(targets []parser.Target) [][]hostService {
 		result = append(result, hostMap[key])
 	}
 	return result
-}
-
-// NmapSummary returns a formatted summary of what would be scanned from an nmap file.
-func NmapSummary(nmapFile string) (string, error) {
-	targets, err := parser.ParseFile(nmapFile, parser.FormatUnknown)
-	if err != nil {
-		return "", err
-	}
-	if len(targets) == 0 {
-		return "no supported services found", nil
-	}
-
-	grouped := make(map[string]int)
-	for _, t := range targets {
-		grouped[t.Service]++
-	}
-
-	summary := fmt.Sprintf("%d targets across %d services:\n", len(targets), len(grouped))
-	for svc, count := range grouped {
-		summary += fmt.Sprintf("  %s: %d\n", svc, count)
-	}
-	return summary, nil
 }

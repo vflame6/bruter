@@ -3,7 +3,6 @@ package utils
 import (
 	"bufio"
 	"bytes"
-	"errors"
 	"io"
 	"os"
 	"strings"
@@ -11,16 +10,11 @@ import (
 	"github.com/vflame6/bruter/logger"
 )
 
-// IsFileExists checks if a file exists at the given path.
+// IsFileExists reports whether filePath can be stat'ed. A path that exists but
+// cannot be examined counts as missing, the same as one that is not there.
 func IsFileExists(filePath string) bool {
 	_, err := os.Stat(filePath)
-	if err == nil {
-		return true // File exists
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		return false // File does not exist
-	}
-	return false
+	return err == nil
 }
 
 func CountLinesInFile(filename string) (int, error) {

@@ -50,7 +50,7 @@ func kdcExchange(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout ti
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 
 	framed := make([]byte, 4+len(request))
-	binary.BigEndian.PutUint32(framed[:4], uint32(len(request))) //nolint:gosec // an AS-REQ is always far below 4 GiB
+	binary.BigEndian.PutUint32(framed[:4], uint32(len(request))) // an AS-REQ is always far below 4 GiB
 	copy(framed[4:], request)
 
 	if _, err = conn.Write(framed); err != nil {

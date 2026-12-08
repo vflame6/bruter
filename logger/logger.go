@@ -1,6 +1,10 @@
-// Package logger provides a configurable logging utility for CLI applications.
-// It supports multiple log levels (FATAL, INFO, DEBUG, SUCCESS) with two modes:
-// QUIET mode (minimal output) and DEBUG mode (verbose output with timestamps).
+// Package logger is the program's console output.
+//
+// A logger runs in one of three modes. Normal mode prefixes each line with its
+// level. Debug mode additionally timestamps every line and enables Debugf.
+// Quiet mode prints results only: informational output is dropped and result
+// lines lose their prefix, so the output can be piped straight into another
+// tool.
 package logger
 
 import (
@@ -9,6 +13,16 @@ import (
 	"os"
 	"sync"
 	"time"
+)
+
+// Level prefixes.
+const (
+	prefixFatal   = "[FATAL]"
+	prefixInfo    = "[*]"
+	prefixDebug   = "[DEBUG]"
+	prefixSuccess = "[+]"
+	prefixFail    = "[-]"
+	prefixVerbose = "[VERBOSE]"
 )
 
 // ProgressClearer is called before each log line to clear any active
@@ -25,17 +39,9 @@ type Logger struct {
 	clearProgress ProgressClearer
 }
 
-// Default logger instance for global access.
-var defaultLogger *Logger
-
-func init() {
-	// Initialize with default settings (neither quiet nor debug).
-	defaultLogger = &Logger{
-		quiet:  false,
-		debug:  false,
-		output: os.Stdout,
-	}
-}
+// defaultLogger is what the package-level functions write through. It starts
+// in normal mode and is replaced by Init.
+var defaultLogger = &Logger{output: os.Stdout}
 
 // New creates a new Logger instance with the specified configuration.
 // Returns an error if both quiet and debug are true.
@@ -69,11 +75,6 @@ func (l *Logger) SetOutput(w io.Writer) {
 	l.output = w
 }
 
-// SetOutput sets the output destination for the default logger.
-func SetOutput(w io.Writer) {
-	defaultLogger.SetOutput(w)
-}
-
 // SetProgressClearer registers a function that clears the progress bar
 // before each log line is printed. This prevents log output from
 // colliding with the progress status line on the terminal.
@@ -83,264 +84,11 @@ func (l *Logger) SetProgressClearer(fn ProgressClearer) {
 	l.clearProgress = fn
 }
 
-// SetProgressClearer registers a progress clearer on the default logger.
-func SetProgressClearer(fn ProgressClearer) {
-	defaultLogger.SetProgressClearer(fn)
-}
-
-// clearLine clears any active progress bar before printing a log line.
-// Must be called while l.mu is held.
-func (l *Logger) clearLine() {
-	if l.clearProgress != nil {
-		l.clearProgress()
-	}
-}
-
-// timestamp returns the current timestamp in a standard format.
-func timestamp() string {
-	return time.Now().Format("2006-01-02 15:04:05")
-}
-
-// Fatal logs a fatal message and exits the program.
-// In QUIET mode: prints message without prefix/timestamp.
-// In DEBUG mode: prints with timestamp and [FATAL] prefix.
-// In normal mode: prints with timestamp and [FATAL] prefix.
-func (l *Logger) Fatal(v ...interface{}) {
-	l.mu.Lock()
-
-	l.clearLine()
-	msg := fmt.Sprint(v...)
-
-	switch {
-	case l.quiet:
-		_, _ = fmt.Fprintln(l.output, msg)
-	case l.debug:
-		_, _ = fmt.Fprintf(l.output, "%s [FATAL] %s\n", timestamp(), msg)
-	default:
-		_, _ = fmt.Fprintf(l.output, "[FATAL] %s\n", msg)
-	}
-
-	l.mu.Unlock()
-	os.Exit(1)
-}
-
-// Fatalf logs a formatted fatal message and exits the program.
-func (l *Logger) Fatalf(format string, v ...interface{}) {
-	l.mu.Lock()
-
-	l.clearLine()
-	msg := fmt.Sprintf(format, v...)
-
-	switch {
-	case l.quiet:
-		_, _ = fmt.Fprintln(l.output, msg)
-	case l.debug:
-		_, _ = fmt.Fprintf(l.output, "%s [FATAL] %s\n", timestamp(), msg)
-	default:
-		_, _ = fmt.Fprintf(l.output, "[FATAL] %s\n", msg)
-	}
-
-	l.mu.Unlock()
-	os.Exit(1)
-}
-
-// Fatal logs a fatal message using the default logger and exits.
-func Fatal(v ...interface{}) {
-	defaultLogger.Fatal(v...)
-}
-
-// Fatalf logs a formatted fatal message using the default logger and exits.
-func Fatalf(format string, v ...interface{}) {
-	defaultLogger.Fatalf(format, v...)
-}
-
-// Info logs an informational message.
-// In QUIET mode: message is suppressed.
-// In DEBUG mode: prints with timestamp and [*] prefix.
-// In normal mode: prints with timestamp and [*] prefix.
-func (l *Logger) Info(v ...interface{}) {
+// SetVerbose enables or disables verbose mode on the logger instance.
+func (l *Logger) SetVerbose(v bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-
-	if l.quiet {
-		return
-	}
-
-	l.clearLine()
-	msg := fmt.Sprint(v...)
-
-	if l.debug {
-		_, _ = fmt.Fprintf(l.output, "%s [*] %s\n", timestamp(), msg)
-	} else {
-		_, _ = fmt.Fprintf(l.output, "[*] %s\n", msg)
-	}
-}
-
-// Infof logs a formatted informational message.
-func (l *Logger) Infof(format string, v ...interface{}) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	if l.quiet {
-		return
-	}
-
-	l.clearLine()
-	msg := fmt.Sprintf(format, v...)
-
-	if l.debug {
-		_, _ = fmt.Fprintf(l.output, "%s [*] %s\n", timestamp(), msg)
-	} else {
-		_, _ = fmt.Fprintf(l.output, "[*] %s\n", msg)
-	}
-}
-
-// Info logs an informational message using the default logger.
-func Info(v ...interface{}) {
-	defaultLogger.Info(v...)
-}
-
-// Infof logs a formatted informational message using the default logger.
-func Infof(format string, v ...interface{}) {
-	defaultLogger.Infof(format, v...)
-}
-
-// Debug logs a debug message.
-// Only printed when DEBUG mode is enabled.
-// Prints with timestamp and [DEBUG] prefix.
-func (l *Logger) Debug(v ...interface{}) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	if !l.debug {
-		return
-	}
-
-	l.clearLine()
-	msg := fmt.Sprint(v...)
-	_, _ = fmt.Fprintf(l.output, "%s [DEBUG] %s\n", timestamp(), msg)
-}
-
-// Debugf logs a formatted debug message.
-func (l *Logger) Debugf(format string, v ...interface{}) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	if !l.debug {
-		return
-	}
-
-	l.clearLine()
-	msg := fmt.Sprintf(format, v...)
-	_, _ = fmt.Fprintf(l.output, "%s [DEBUG] %s\n", timestamp(), msg)
-}
-
-// Debug logs a debug message using the default logger.
-func Debug(v ...interface{}) {
-	defaultLogger.Debug(v...)
-}
-
-// Debugf logs a formatted debug message using the default logger.
-func Debugf(format string, v ...interface{}) {
-	defaultLogger.Debugf(format, v...)
-}
-
-// Success logs a success message.
-// In QUIET mode: prints message without prefix/timestamp.
-// In DEBUG mode: prints with timestamp and [+] prefix.
-// In normal mode: prints with [+] prefix.
-func (l *Logger) Success(v ...interface{}) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	l.clearLine()
-	msg := fmt.Sprint(v...)
-
-	switch {
-	case l.quiet:
-		_, _ = fmt.Fprintln(l.output, msg)
-	case l.debug:
-		_, _ = fmt.Fprintf(l.output, "%s [+] %s\n", timestamp(), msg)
-	default:
-		_, _ = fmt.Fprintf(l.output, "[+] %s\n", msg)
-	}
-}
-
-// Successf logs a formatted success message.
-func (l *Logger) Successf(format string, v ...interface{}) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	l.clearLine()
-	msg := fmt.Sprintf(format, v...)
-
-	switch {
-	case l.quiet:
-		_, _ = fmt.Fprintln(l.output, msg)
-	case l.debug:
-		_, _ = fmt.Fprintf(l.output, "%s [+] %s\n", timestamp(), msg)
-	default:
-		_, _ = fmt.Fprintf(l.output, "[+] %s\n", msg)
-	}
-}
-
-// Success logs a success message using the default logger.
-func Success(v ...interface{}) {
-	defaultLogger.Success(v...)
-}
-
-// Successf logs a formatted success message using the default logger.
-func Successf(format string, v ...interface{}) {
-	defaultLogger.Successf(format, v...)
-}
-
-// Fail logs a fail message.
-// In QUIET mode: prints message without prefix/timestamp.
-// In DEBUG mode: prints with timestamp and [-] prefix.
-// In normal mode: prints with [-] prefix.
-func (l *Logger) Fail(v ...interface{}) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	l.clearLine()
-	msg := fmt.Sprint(v...)
-
-	switch {
-	case l.quiet:
-		_, _ = fmt.Fprintln(l.output, msg)
-	case l.debug:
-		_, _ = fmt.Fprintf(l.output, "%s [-] %s\n", timestamp(), msg)
-	default:
-		_, _ = fmt.Fprintf(l.output, "[-] %s\n", msg)
-	}
-}
-
-// Failf logs a formatted fail message.
-func (l *Logger) Failf(format string, v ...interface{}) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	l.clearLine()
-	msg := fmt.Sprintf(format, v...)
-
-	switch {
-	case l.quiet:
-		_, _ = fmt.Fprintln(l.output, msg)
-	case l.debug:
-		_, _ = fmt.Fprintf(l.output, "%s [-] %s\n", timestamp(), msg)
-	default:
-		_, _ = fmt.Fprintf(l.output, "[-] %s\n", msg)
-	}
-}
-
-// Fail logs a fail message using the default logger.
-func Fail(v ...interface{}) {
-	defaultLogger.Fail(v...)
-}
-
-// Failf logs a formatted fail message using the default logger.
-func Failf(format string, v ...interface{}) {
-	defaultLogger.Failf(format, v...)
+	l.verbose = v
 }
 
 // IsQuiet returns whether the logger is in quiet mode.
@@ -350,41 +98,123 @@ func (l *Logger) IsQuiet() bool {
 	return l.quiet
 }
 
-// IsQuiet returns whether the default logger is in quiet mode.
-func IsQuiet() bool {
-	return defaultLogger.IsQuiet()
+// write prints one line. The progress line is cleared first so the two never
+// share a terminal row, and debug mode timestamps the line. An empty prefix
+// prints the bare message. Must be called with l.mu held.
+func (l *Logger) write(prefix, msg string) {
+	if l.clearProgress != nil {
+		l.clearProgress()
+	}
+
+	switch {
+	case prefix == "":
+		_, _ = fmt.Fprintln(l.output, msg)
+	case l.debug:
+		_, _ = fmt.Fprintf(l.output, "%s %s %s\n", time.Now().Format("2006-01-02 15:04:05"), prefix, msg)
+	default:
+		_, _ = fmt.Fprintf(l.output, "%s %s\n", prefix, msg)
+	}
 }
 
-// SetVerbose enables or disables verbose mode on the logger instance.
-func (l *Logger) SetVerbose(v bool) {
+// result prints a line that is part of the program's results, which quiet mode
+// keeps but strips of its prefix.
+func (l *Logger) result(prefix, msg string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.verbose = v
+
+	if l.quiet {
+		prefix = ""
+	}
+	l.write(prefix, msg)
 }
 
-// SetVerbose enables or disables verbose mode on the default logger.
-func SetVerbose(v bool) {
-	defaultLogger.SetVerbose(v)
+// Fatal logs a fatal message and exits the program with status 1.
+func (l *Logger) Fatal(v ...any) {
+	l.result(prefixFatal, fmt.Sprint(v...))
+	os.Exit(1)
 }
 
-// Verbosef logs a formatted verbose message with a timestamp prefix.
-// Only prints when verbose mode is enabled. Independent of quiet/debug modes.
-func (l *Logger) Verbosef(format string, v ...interface{}) {
+// Infof logs a formatted informational message. Suppressed in quiet mode.
+func (l *Logger) Infof(format string, v ...any) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+
+	if l.quiet {
+		return
+	}
+	l.write(prefixInfo, fmt.Sprintf(format, v...))
+}
+
+// Debugf logs a formatted debug message. Printed in debug mode only.
+func (l *Logger) Debugf(format string, v ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if !l.debug {
+		return
+	}
+	l.write(prefixDebug, fmt.Sprintf(format, v...))
+}
+
+// Success logs a success message. Quiet mode prints it without the prefix.
+func (l *Logger) Success(v ...any) {
+	l.result(prefixSuccess, fmt.Sprint(v...))
+}
+
+// Successf logs a formatted success message.
+func (l *Logger) Successf(format string, v ...any) {
+	l.result(prefixSuccess, fmt.Sprintf(format, v...))
+}
+
+// Failf logs a formatted failure message. Quiet mode prints it without the
+// prefix.
+func (l *Logger) Failf(format string, v ...any) {
+	l.result(prefixFail, fmt.Sprintf(format, v...))
+}
+
+// Verbosef logs a formatted verbose message. It follows SetVerbose alone, so
+// it prints in quiet mode too.
+func (l *Logger) Verbosef(format string, v ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
 	if !l.verbose {
 		return
 	}
-	l.clearLine()
-	msg := fmt.Sprintf(format, v...)
-	if l.debug {
-		_, _ = fmt.Fprintf(l.output, "%s [VERBOSE] %s\n", timestamp(), msg)
-	} else {
-		_, _ = fmt.Fprintf(l.output, "[VERBOSE] %s\n", msg)
-	}
+	l.write(prefixVerbose, fmt.Sprintf(format, v...))
 }
 
+// The functions below do the same through the default logger.
+
+// SetOutput sets the output destination for the default logger.
+func SetOutput(w io.Writer) { defaultLogger.SetOutput(w) }
+
+// SetProgressClearer registers a progress clearer on the default logger.
+func SetProgressClearer(fn ProgressClearer) { defaultLogger.SetProgressClearer(fn) }
+
+// SetVerbose enables or disables verbose mode on the default logger.
+func SetVerbose(v bool) { defaultLogger.SetVerbose(v) }
+
+// IsQuiet returns whether the default logger is in quiet mode.
+func IsQuiet() bool { return defaultLogger.IsQuiet() }
+
+// Fatal logs a fatal message using the default logger and exits.
+func Fatal(v ...any) { defaultLogger.Fatal(v...) }
+
+// Infof logs a formatted informational message using the default logger.
+func Infof(format string, v ...any) { defaultLogger.Infof(format, v...) }
+
+// Debugf logs a formatted debug message using the default logger.
+func Debugf(format string, v ...any) { defaultLogger.Debugf(format, v...) }
+
+// Success logs a success message using the default logger.
+func Success(v ...any) { defaultLogger.Success(v...) }
+
+// Successf logs a formatted success message using the default logger.
+func Successf(format string, v ...any) { defaultLogger.Successf(format, v...) }
+
+// Failf logs a formatted failure message using the default logger.
+func Failf(format string, v ...any) { defaultLogger.Failf(format, v...) }
+
 // Verbosef logs a formatted verbose message using the default logger.
-func Verbosef(format string, v ...interface{}) {
-	defaultLogger.Verbosef(format, v...)
-}
+func Verbosef(format string, v ...any) { defaultLogger.Verbosef(format, v...) }

@@ -10,7 +10,6 @@ import (
 // It reads atomic counters from the Scanner and refreshes periodically.
 type Progress struct {
 	scanner       *Scanner
-	totalCreds    int64 // total credential pairs per target (users × passwords)
 	totalAttempts int64 // total attempts across all targets (totalCreds × targetCount)
 	startTime     time.Time
 	stopCh        chan struct{}
@@ -23,7 +22,6 @@ type Progress struct {
 func NewProgress(s *Scanner, totalCreds int64, targetCount int64) *Progress {
 	return &Progress{
 		scanner:       s,
-		totalCreds:    totalCreds,
 		totalAttempts: totalCreds * targetCount,
 		startTime:     time.Now(),
 		stopCh:        make(chan struct{}),

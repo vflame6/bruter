@@ -1,14 +1,14 @@
 package utils
 
 import (
-	"crypto/md5" //nolint:gosec
+	"crypto/md5"
 	"fmt"
 	"strings"
 )
 
 // MD5Hex returns the lowercase hex-encoded MD5 hash of s.
 func MD5Hex(s string) string {
-	sum := md5.Sum([]byte(s)) //nolint:gosec
+	sum := md5.Sum([]byte(s))
 	return fmt.Sprintf("%x", sum)
 }
 

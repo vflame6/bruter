@@ -18,8 +18,8 @@ const (
 	FormatNexpose
 )
 
-// DetectFormat sniffs the first few lines of a file to determine whether
-// it is GNMAP or XML format.
+// DetectFormat sniffs the first few lines of a file to tell which scan format
+// it is. A readable file it does not recognize is FormatUnknown, not an error.
 func DetectFormat(path string) (Format, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -58,10 +58,10 @@ func DetectFormat(path string) (Format, error) {
 	return FormatUnknown, nil
 }
 
-// ParseFile auto-detects the format and parses the nmap output file.
-// Use forceFormat to override auto-detection (FormatGNMAP or FormatXML).
-func ParseFile(path string, forceFormat Format) ([]Target, error) {
-	format := forceFormat
+// ParseFile parses a scan output file. Pass FormatUnknown to have the format
+// detected from the content, or the format itself when the caller has already
+// run DetectFormat and has no need for the file to be sniffed twice.
+func ParseFile(path string, format Format) ([]Target, error) {
 	if format == FormatUnknown {
 		var err error
 		format, err = DetectFormat(path)

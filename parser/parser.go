@@ -1,20 +1,13 @@
-// Package parser provides nmap output file parsing (GNMAP and XML formats).
-// It extracts host:port + service name triples and maps nmap service names
-// to bruter module names.
+// Package parser reads scan output and maps every service in it to the bruter
+// module that can test it. It understands nmap (GNMAP and XML), Nessus and
+// Nexpose files, and host:port or JSON lines piped from other tools.
 package parser
 
-import "fmt"
-
-// Target represents a discovered service from nmap output.
+// Target is one service a scan found: where it is and which module tests it.
 type Target struct {
 	Host    string // IP or hostname
 	Port    int    // port number
-	Service string // bruter module name (mapped from nmap service)
-}
-
-// String returns "host:port (service)".
-func (t Target) String() string {
-	return fmt.Sprintf("%s:%d (%s)", t.Host, t.Port, t.Service)
+	Service string // bruter module name
 }
 
 // serviceMap maps nmap service names to bruter module names.

@@ -254,32 +254,10 @@ func reverseString(s string) string {
 }
 
 // loadCredentials pre-loads usernames, passwords, and combo lists into Options.
-// When --vulns is set without --defaults, no wordlists are loaded (vuln checks
-// and default creds carry their own credentials in the module registry).
+// It loads the same lists in every mode: a --vulns run without --defaults never
+// starts the wordlist pass (see ParallelHandler), but the dashboard and the
+// reachability probe still read them.
 func (s *Scanner) loadCredentials() {
-	// --vulns without --defaults: no wordlist loading needed
-	if s.Opts.Vulns && !s.Opts.Defaults {
-		// Still load user-supplied -u/-p if provided (for targeted vuln scans)
-		if s.Opts.Usernames != "" {
-			s.Opts.UsernameList = utils.LoadLines(s.Opts.Usernames)
-		}
-		if s.Opts.Passwords != "" {
-			s.Opts.PasswordList = utils.LoadLines(s.Opts.Passwords)
-		}
-		if s.Opts.Combo != "" {
-			for _, line := range utils.LoadLines(s.Opts.Combo) {
-				parts := strings.SplitN(line, ":", 2)
-				if len(parts) == 2 {
-					s.Opts.ComboList = append(s.Opts.ComboList, modules.Credential{
-						Username: parts[0],
-						Password: parts[1],
-					})
-				}
-			}
-		}
-		return
-	}
-
 	if s.Opts.Usernames != "" {
 		s.Opts.UsernameList = utils.LoadLines(s.Opts.Usernames)
 	}
@@ -395,29 +373,6 @@ func (s *Scanner) buildPasswordLists() ([]string, []string) {
 	s.Opts.PasswordList = defaultPasswords
 
 	return defaultPasswords, sshkeyPasswords
-}
-
-// runWithResults wraps a scan function with progress display, results collection,
-// and final stats — shared boilerplate for RunNmapWithResults and RunStdinWithResults.
-func (s *Scanner) runWithResults(ctx context.Context, scanFunc func() error) error {
-	var resultsWg sync.WaitGroup
-	resultsWg.Add(1)
-	go GetResults(s.Results, s.Opts.OutputFile, &resultsWg, s.Successes, s.Opts.JSON)
-
-	// Run the scan function, which sets TargetCount, loads credentials,
-	// and manages its own progress display.
-	err := scanFunc()
-
-	resultsWg.Wait()
-	s.Stop()
-
-	if ctx.Err() != nil {
-		logger.Infof("Interrupted: %d credential pairs tried, %d successful logins found", s.Attempts.Load(), s.Successes.Load())
-	} else {
-		logger.Infof("Done: %d credential pairs tried, %d successful logins found", s.Attempts.Load(), s.Successes.Load())
-	}
-
-	return err
 }
 
 // NewScanner function creates new scanner object based on options

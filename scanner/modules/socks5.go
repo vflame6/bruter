@@ -45,9 +45,9 @@ func SOCKS5Handler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout 
 
 	payload := make([]byte, 0, 3+len(user)+len(pass))
 	payload = append(payload, 0x01)            // VER
-	payload = append(payload, byte(len(user))) //nolint:gosec // length fits in byte; username length validated implicitly
+	payload = append(payload, byte(len(user))) // RFC 1929 carries each length in one byte
 	payload = append(payload, user...)
-	payload = append(payload, byte(len(pass))) //nolint:gosec
+	payload = append(payload, byte(len(pass)))
 	payload = append(payload, pass...)
 
 	if _, err = conn.Write(payload); err != nil {

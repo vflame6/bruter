@@ -3,17 +3,43 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/vflame6/bruter/logger"
 	"github.com/vflame6/bruter/scanner/modules"
+	"github.com/vflame6/bruter/utils"
 )
+
+// Addresses in these tests come from the ranges RFC 5737 reserves for
+// documentation, which are not routed anywhere. The tools that authenticate are
+// additionally only ever pointed at a module registered by fakeModule, so a
+// test whose guard is broken records an attempt instead of putting a real
+// logon on the wire.
+const (
+	scopeFile     = "192.0.2.0/24\n"
+	inScope       = "192.0.2.5"
+	outOfScope    = "198.51.100.8"
+	fakeModuleTag = "mcptest-"
+)
+
+func TestMain(m *testing.M) {
+	// The server always runs with a quiet logger (see runMCPServer in main.go),
+	// because stdout belongs to the protocol.
+	if err := logger.Init(true, false); err != nil {
+		panic(err)
+	}
+	logger.SetOutput(io.Discard)
+	os.Exit(m.Run())
+}
 
 // connect starts the server on an in-memory transport and returns a connected
 // client session.
@@ -22,17 +48,10 @@ func connect(t *testing.T, scope *Scope) *mcp.ClientSession {
 
 	serverTransport, clientTransport := mcp.NewInMemoryTransports()
 
-	server := mcp.NewServer(&mcp.Implementation{Name: "bruter", Version: "test"},
-		&mcp.ServerOptions{Instructions: instructions})
-	registerReadOnlyTools(server, scope)
-	if scope != nil {
-		registerActiveTools(server, scope)
-	}
-
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
 
-	serverSession, err := server.Connect(ctx, serverTransport, nil)
+	serverSession, err := newServer("test", scope).Connect(ctx, serverTransport, nil)
 	if err != nil {
 		t.Fatalf("server connect: %v", err)
 	}
@@ -89,6 +108,82 @@ func testScope(t *testing.T, body string) *Scope {
 	return scope
 }
 
+// fakeModule registers an inert protocol module for the duration of a test. It
+// accepts exactly the credential in valid, opens no connection, and remembers
+// every account it was asked to try.
+type fakeModule struct {
+	name string
+
+	mu    sync.Mutex
+	tried []modules.Credential
+}
+
+func registerFakeModule(t *testing.T, suffix string, valid modules.Credential) *fakeModule {
+	t.Helper()
+
+	fake := &fakeModule{name: fakeModuleTag + suffix}
+	if _, exists := modules.Modules[fake.name]; exists {
+		t.Fatalf("module %q already exists; pick a name that cannot collide", fake.name)
+	}
+	modules.Modules[fake.name] = modules.Module{
+		DefaultPort: 9,
+		// The reachability probe then uses a random principal, so what the
+		// module records for a named account is exactly what the run tried.
+		SkipDefaultCredProbe: true,
+		Handler: func(_ context.Context, _ *utils.ProxyAwareDialer, _ time.Duration, _ *modules.Target, cred *modules.Credential) (bool, error) {
+			fake.mu.Lock()
+			fake.tried = append(fake.tried, *cred)
+			fake.mu.Unlock()
+			return *cred == valid, nil
+		},
+	}
+	t.Cleanup(func() { delete(modules.Modules, fake.name) })
+	return fake
+}
+
+// passwordsTriedFor lists the passwords the module was asked to try for one
+// account, in order.
+func (f *fakeModule) passwordsTriedFor(username string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	var out []string
+	for _, cred := range f.tried {
+		if cred.Username == username {
+			out = append(out, cred.Password)
+		}
+	}
+	return out
+}
+
+// attempts is how many times the module was called at all, probes included.
+func (f *fakeModule) attempts() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.tried)
+}
+
+// sprayArgs is a spray call that passes every rule, for tests to break one
+// field of.
+func sprayArgs(service string, overrides map[string]any) map[string]any {
+	args := map[string]any{
+		"service":               service,
+		"targets":               []string{inScope},
+		"usernames":             []string{"alice"},
+		"passwords":             []string{"Autumn2026"},
+		"delay_seconds":         60,
+		"max_attempts_per_user": 3,
+	}
+	for key, value := range overrides {
+		if value == nil {
+			delete(args, key)
+			continue
+		}
+		args[key] = value
+	}
+	return args
+}
+
 func TestWithoutScopeOnlyReadOnlyToolsExist(t *testing.T) {
 	// The operator not configuring a scope is the operator not authorizing
 	// anything, so the tools that put traffic on the wire must not exist at
@@ -103,7 +198,7 @@ func TestWithoutScopeOnlyReadOnlyToolsExist(t *testing.T) {
 }
 
 func TestWithScopeActiveToolsAppear(t *testing.T) {
-	session := connect(t, testScope(t, "10.10.20.0/24\n"))
+	session := connect(t, testScope(t, scopeFile))
 
 	got := toolNames(t, session)
 	want := []string{"check_scope", "list_services", "parse_scan", "run_module", "spray"}
@@ -140,10 +235,10 @@ func TestListServicesMatchesRegistry(t *testing.T) {
 }
 
 func TestCheckScopeSeparatesAllowedFromRejected(t *testing.T) {
-	session := connect(t, testScope(t, "10.10.20.0/24\ndc01.corp.local\n"))
+	session := connect(t, testScope(t, scopeFile+"dc01.corp.local\n"))
 
 	text, isErr := callText(t, session, "check_scope", map[string]any{
-		"targets": []string{"10.10.20.5", "dc01.corp.local", "8.8.8.8"},
+		"targets": []string{inScope, "dc01.corp.local", outOfScope},
 	})
 	if isErr {
 		t.Fatalf("check_scope failed: %s", text)
@@ -159,38 +254,91 @@ func TestCheckScopeSeparatesAllowedFromRejected(t *testing.T) {
 	if len(out.Allowed) != 2 {
 		t.Errorf("allowed = %v, want the two in-scope targets", out.Allowed)
 	}
-	if len(out.Rejected) != 1 || out.Rejected[0] != "8.8.8.8" {
-		t.Errorf("rejected = %v, want [8.8.8.8]", out.Rejected)
+	if len(out.Rejected) != 1 || out.Rejected[0] != outOfScope {
+		t.Errorf("rejected = %v, want [%s]", out.Rejected, outOfScope)
 	}
 }
 
-func TestRunModuleRefusesOutOfScopeTargets(t *testing.T) {
-	session := connect(t, testScope(t, "10.10.20.0/24\n"))
+func TestActiveToolsRefuseOutOfScopeTargets(t *testing.T) {
+	tools := map[string]func(service string) map[string]any{
+		"run_module": func(service string) map[string]any {
+			return map[string]any{
+				"service":   service,
+				"targets":   []string{inScope, outOfScope},
+				"usernames": []string{"root"},
+				"passwords": []string{"toor"},
+			}
+		},
+		"spray": func(service string) map[string]any {
+			return sprayArgs(service, map[string]any{"targets": []string{inScope, outOfScope}})
+		},
+	}
+
+	for tool, args := range tools {
+		t.Run(tool, func(t *testing.T) {
+			fake := registerFakeModule(t, "scope-"+tool, modules.Credential{})
+			session := connect(t, testScope(t, scopeFile))
+
+			text, isErr := callText(t, session, tool, args(fake.name))
+			if !isErr {
+				t.Fatalf("an out-of-scope target was accepted: %s", text)
+			}
+			if !strings.Contains(text, outOfScope) {
+				t.Errorf("error does not name the offending target: %s", text)
+			}
+			// A partial run would teach an agent that over-asking is free.
+			if !strings.Contains(text, "Nothing was tested") {
+				t.Errorf("error does not state that nothing ran: %s", text)
+			}
+			if n := fake.attempts(); n != 0 {
+				t.Errorf("the module was called %d time(s) for a refused request", n)
+			}
+		})
+	}
+}
+
+func TestRunModuleReportsWhatItFound(t *testing.T) {
+	valid := modules.Credential{Username: "admin", Password: "hunter2"}
+	fake := registerFakeModule(t, "found", valid)
+	session := connect(t, testScope(t, scopeFile))
 
 	text, isErr := callText(t, session, "run_module", map[string]any{
-		"service":   "ssh",
-		"targets":   []string{"10.10.20.5", "8.8.8.8"},
-		"usernames": []string{"root"},
-		"passwords": []string{"toor"},
+		"service":   fake.name,
+		"targets":   []string{inScope},
+		"usernames": []string{"root", "admin"},
+		"passwords": []string{"toor", "hunter2"},
 	})
-	if !isErr {
-		t.Fatalf("an out-of-scope target was accepted: %s", text)
+	if isErr {
+		t.Fatalf("run_module failed: %s", text)
 	}
-	if !strings.Contains(text, "8.8.8.8") {
-		t.Errorf("error does not name the offending target: %s", text)
+
+	var out runOutput
+	if err := json.Unmarshal([]byte(text), &out); err != nil {
+		t.Fatalf("parse output %q: %v", text, err)
 	}
-	// A partial run would teach an agent that over-asking is free.
-	if !strings.Contains(text, "Nothing was tested") {
-		t.Errorf("error does not state that nothing ran: %s", text)
+
+	want := credentialHit{Target: inScope, Port: 9, Service: fake.name, Username: valid.Username, Password: valid.Password}
+	if len(out.Found) != 1 || out.Found[0] != want {
+		t.Errorf("found = %+v, want exactly %+v", out.Found, want)
+	}
+	if out.Service != fake.name || out.Targets != 1 {
+		t.Errorf("service = %q, targets = %d, want %q and 1", out.Service, out.Targets, fake.name)
+	}
+	// Four pairs were supplied; the probe is not counted as an attempt.
+	if out.Attempts != 4 {
+		t.Errorf("attempts = %d, want 4", out.Attempts)
+	}
+	if out.TimedOut {
+		t.Error("timed_out = true for a run that finished")
 	}
 }
 
 func TestRunModuleRejectsUnknownService(t *testing.T) {
-	session := connect(t, testScope(t, "10.10.20.0/24\n"))
+	session := connect(t, testScope(t, scopeFile))
 
 	text, isErr := callText(t, session, "run_module", map[string]any{
 		"service":   "not-a-protocol",
-		"targets":   []string{"10.10.20.5"},
+		"targets":   []string{inScope},
 		"usernames": []string{"root"},
 		"passwords": []string{"toor"},
 	})
@@ -203,47 +351,97 @@ func TestRunModuleRejectsUnknownService(t *testing.T) {
 }
 
 func TestRunModuleRequiresCredentials(t *testing.T) {
-	session := connect(t, testScope(t, "10.10.20.0/24\n"))
+	fake := registerFakeModule(t, "nocreds", modules.Credential{})
+	session := connect(t, testScope(t, scopeFile))
 
 	text, isErr := callText(t, session, "run_module", map[string]any{
-		"service": "ssh",
-		"targets": []string{"10.10.20.5"},
+		"service": fake.name,
+		"targets": []string{inScope},
 	})
 	if !isErr {
 		t.Fatalf("a run with no credentials was accepted: %s", text)
 	}
-}
-
-func TestSprayRequiresDelay(t *testing.T) {
-	session := connect(t, testScope(t, "10.10.20.0/24\n"))
-
-	text, isErr := callText(t, session, "spray", map[string]any{
-		"service":   "smb",
-		"targets":   []string{"10.10.20.5"},
-		"usernames": []string{"alice"},
-		"passwords": []string{"Autumn2026"},
-	})
-	if !isErr {
-		t.Fatalf("a spray with no round delay was accepted: %s", text)
+	if !strings.Contains(text, "use_defaults") {
+		t.Errorf("error does not say how to supply credentials: %s", text)
 	}
-	if !strings.Contains(text, "delay_seconds") {
-		t.Errorf("error does not name delay_seconds: %s", text)
+	if n := fake.attempts(); n != 0 {
+		t.Errorf("the module was called %d time(s) for a refused request", n)
 	}
 }
 
-func TestSprayRejectsJitterLargerThanDelay(t *testing.T) {
-	session := connect(t, testScope(t, "10.10.20.0/24\n"))
+// TestSprayRejectsUnsafeSettings covers the rules the spray handler applies
+// itself. Each case is otherwise a valid call, so the rule under test is the
+// only thing that can refuse it; leaving a required field out altogether is
+// refused earlier, by the input schema, and is covered separately below.
+func TestSprayRejectsUnsafeSettings(t *testing.T) {
+	cases := []struct {
+		name      string
+		overrides map[string]any
+		wantText  string
+	}{
+		{
+			name:      "no pause between rounds",
+			overrides: map[string]any{"delay_seconds": 0},
+			wantText:  "delay_seconds is required and must be positive",
+		},
+		{
+			name:      "jitter larger than the delay",
+			overrides: map[string]any{"delay_seconds": 60, "jitter_seconds": 120},
+			wantText:  "jitter_seconds (120) cannot exceed delay_seconds (60)",
+		},
+		{
+			// A lockout-safe tool that defaults to unlimited attempts per
+			// account is not lockout-safe.
+			name:      "no per-account cap",
+			overrides: map[string]any{"max_attempts_per_user": 0},
+			wantText:  "max_attempts_per_user is required and must be positive",
+		},
+		{
+			name:      "no passwords",
+			overrides: map[string]any{"passwords": []string{}},
+			wantText:  "spray needs both usernames and passwords",
+		},
+	}
 
-	text, isErr := callText(t, session, "spray", map[string]any{
-		"service":        "smb",
-		"targets":        []string{"10.10.20.5"},
-		"usernames":      []string{"alice"},
-		"passwords":      []string{"Autumn2026"},
-		"delay_seconds":  60,
-		"jitter_seconds": 120,
-	})
-	if !isErr {
-		t.Fatalf("jitter larger than the delay was accepted: %s", text)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := registerFakeModule(t, "unsafe", modules.Credential{})
+			session := connect(t, testScope(t, scopeFile))
+
+			text, isErr := callText(t, session, "spray", sprayArgs(fake.name, tc.overrides))
+			if !isErr {
+				t.Fatalf("the call was accepted: %s", text)
+			}
+			if !strings.Contains(text, tc.wantText) {
+				t.Errorf("error = %q, want it to contain %q", text, tc.wantText)
+			}
+			if n := fake.attempts(); n != 0 {
+				t.Errorf("the module was called %d time(s) for a refused request", n)
+			}
+		})
+	}
+}
+
+// TestSprayInputSchemaRequiresTheSafetyFields pins the two fields a client must
+// not be able to leave out: the schema marks them required because their
+// struct tags carry no omitempty.
+func TestSprayInputSchemaRequiresTheSafetyFields(t *testing.T) {
+	for _, field := range []string{"delay_seconds", "max_attempts_per_user"} {
+		t.Run(field, func(t *testing.T) {
+			fake := registerFakeModule(t, "schema", modules.Credential{})
+			session := connect(t, testScope(t, scopeFile))
+
+			text, isErr := callText(t, session, "spray", sprayArgs(fake.name, map[string]any{field: nil}))
+			if !isErr {
+				t.Fatalf("a spray without %s was accepted: %s", field, text)
+			}
+			if !strings.Contains(text, field) {
+				t.Errorf("error does not name %s: %s", field, text)
+			}
+			if n := fake.attempts(); n != 0 {
+				t.Errorf("the module was called %d time(s) for a refused request", n)
+			}
+		})
 	}
 }
 
@@ -252,13 +450,13 @@ func TestParseScanFlagsOutOfScopeFindings(t *testing.T) {
 	// must say which findings are actually testable rather than hiding them.
 	scan := filepath.Join(t.TempDir(), "scan.gnmap")
 	body := "# Nmap 7.95 scan initiated\n" +
-		"Host: 10.10.20.14 ()\tPorts: 445/open/tcp//microsoft-ds///, 88/open/tcp//kerberos-sec///\n" +
-		"Host: 8.8.8.8 ()\tPorts: 22/open/tcp//ssh///\n"
+		"Host: 192.0.2.14 ()\tPorts: 445/open/tcp//microsoft-ds///, 88/open/tcp//kerberos-sec///\n" +
+		"Host: " + outOfScope + " ()\tPorts: 22/open/tcp//ssh///\n"
 	if err := os.WriteFile(scan, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	session := connect(t, testScope(t, "10.10.20.0/24\n"))
+	session := connect(t, testScope(t, scopeFile))
 
 	text, isErr := callText(t, session, "parse_scan", map[string]any{"path": scan})
 	if isErr {
@@ -273,29 +471,34 @@ func TestParseScanFlagsOutOfScopeFindings(t *testing.T) {
 		t.Errorf("format = %q, want nmap-gnmap", out.Format)
 	}
 
-	var inScope, outOfScope int
+	var inScopeCount, outOfScopeCount int
 	for _, target := range out.Targets {
 		if target.InScope {
-			inScope++
+			inScopeCount++
 			continue
 		}
-		outOfScope++
-		if target.Host != "8.8.8.8" {
+		outOfScopeCount++
+		if target.Host != outOfScope {
 			t.Errorf("unexpected out-of-scope host %s", target.Host)
 		}
 	}
-	if inScope != 2 {
-		t.Errorf("in-scope targets = %d, want 2 (smb and kerberos on 10.10.20.14)", inScope)
+	if inScopeCount != 2 {
+		t.Errorf("in-scope targets = %d, want 2 (smb and kerberos on 192.0.2.14)", inScopeCount)
 	}
-	if outOfScope != 1 {
-		t.Errorf("out-of-scope targets = %d, want 1", outOfScope)
+	if outOfScopeCount != 1 {
+		t.Errorf("out-of-scope targets = %d, want 1", outOfScopeCount)
 	}
 }
 
 func TestParseScanRequiresPath(t *testing.T) {
 	session := connect(t, nil)
-	if text, isErr := callText(t, session, "parse_scan", map[string]any{"path": "  "}); !isErr {
+
+	text, isErr := callText(t, session, "parse_scan", map[string]any{"path": "  "})
+	if !isErr {
 		t.Fatalf("an empty path was accepted: %s", text)
+	}
+	if !strings.Contains(text, "path is required") {
+		t.Errorf("error = %q, want it to say the path is required", text)
 	}
 }
 
@@ -309,55 +512,30 @@ func TestInstructionsStateTheScopeRule(t *testing.T) {
 	}
 }
 
-// --- review follow-ups ---
-
-func TestSprayRequiresAnAccountCap(t *testing.T) {
-	// A lockout-safe tool that defaults to unlimited attempts per account is
-	// not lockout-safe.
-	session := connect(t, testScope(t, "10.10.20.0/24\n"))
-
-	text, isErr := callText(t, session, "spray", map[string]any{
-		"service":       "smb",
-		"targets":       []string{"10.10.20.5"},
-		"usernames":     []string{"alice"},
-		"passwords":     []string{"Autumn2026"},
-		"delay_seconds": 60,
-	})
-	if !isErr {
-		t.Fatalf("a spray with no per-account cap was accepted: %s", text)
-	}
-	if !strings.Contains(text, "max_attempts_per_user") {
-		t.Errorf("error does not name the missing field: %s", text)
-	}
-}
-
 func TestSprayCapIsSharedAcrossCalls(t *testing.T) {
 	// The budget must belong to the server, not the call, or an agent can
 	// reset every account's allowance by calling spray again.
-	session := connect(t, testScope(t, "10.10.20.0/24\n"))
+	fake := registerFakeModule(t, "budget", modules.Credential{})
+	session := connect(t, testScope(t, scopeFile))
 
-	args := func(cap int) map[string]any {
-		return map[string]any{
-			"service":               "smb",
-			"targets":               []string{"10.10.20.5"},
-			"usernames":             []string{"alice"},
-			"passwords":             []string{"Autumn2026"},
-			"delay_seconds":         1,
-			"max_attempts_per_user": cap,
-			"max_runtime_seconds":   5,
-			"timeout_seconds":       1,
-		}
+	spray := func(password string, limit int) (string, bool) {
+		return callText(t, session, "spray", sprayArgs(fake.name, map[string]any{
+			"passwords":             []string{password},
+			"max_attempts_per_user": limit,
+		}))
 	}
 
-	// First call fixes the shared cap. 10.10.20.5 does not exist, so the run
-	// itself just finds nothing; what matters is that the budget is created.
-	if text, isErr := callText(t, session, "spray", args(3)); isErr {
+	// The first call fixes the cap at one attempt per account and spends it.
+	if text, isErr := spray("Autumn2026", 1); isErr {
 		t.Fatalf("first spray failed: %s", text)
+	}
+	if got := fake.passwordsTriedFor("alice"); len(got) != 1 || got[0] != "Autumn2026" {
+		t.Fatalf("first spray tried %v for alice, want [Autumn2026]", got)
 	}
 
 	// A second call asking for a different cap must be refused rather than
 	// silently replacing the shared budget.
-	text, isErr := callText(t, session, "spray", args(10))
+	text, isErr := spray("Winter2026", 10)
 	if !isErr {
 		t.Fatalf("a second spray silently changed the shared cap: %s", text)
 	}
@@ -365,8 +543,12 @@ func TestSprayCapIsSharedAcrossCalls(t *testing.T) {
 		t.Errorf("error does not explain the shared budget: %s", text)
 	}
 
-	// Reusing the original value is fine.
-	if text, isErr := callText(t, session, "spray", args(3)); isErr {
+	// Reusing the original cap is accepted, but alice's one attempt is spent:
+	// a fresh allowance here is exactly the reset this guards against.
+	if text, isErr := spray("Winter2026", 1); isErr {
 		t.Fatalf("reusing the established cap was refused: %s", text)
+	}
+	if got := fake.passwordsTriedFor("alice"); len(got) != 1 {
+		t.Errorf("alice was tried with %v across two calls under a cap of 1", got)
 	}
 }

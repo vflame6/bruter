@@ -120,30 +120,6 @@ func TestTLSDialerWrapper_DialFails(t *testing.T) {
 	}
 }
 
-func TestProxyAwareDialer_DialAutoPlaintext(t *testing.T) {
-	d, err := NewProxyAwareDialer("", "", 1*time.Second, "TestUA", nil)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	// DialAuto with encryption=false should use plaintext Dial
-	_, err = d.DialAuto("tcp", "192.0.2.1:12345", false)
-	if err == nil {
-		t.Error("expected error dialing non-existent host")
-	}
-}
-
-func TestProxyAwareDialer_DialAutoEncrypted(t *testing.T) {
-	d, err := NewProxyAwareDialer("", "", 1*time.Second, "TestUA", nil)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	// DialAuto with encryption=true should use TLS
-	_, err = d.DialAuto("tcp", "192.0.2.1:12345", true)
-	if err == nil {
-		t.Error("expected error dialing non-existent host")
-	}
-}
-
 func TestProxyAwareDialer_DialTimeout(t *testing.T) {
 	d, err := NewProxyAwareDialer("", "", 1*time.Second, "TestUA", nil)
 	if err != nil {

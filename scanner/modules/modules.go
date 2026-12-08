@@ -95,15 +95,12 @@ var Modules = map[string]Module{
 	// user@REALM.
 	"kerberos": {
 		DefaultPort: 88, Handler: KerberosHandler,
-		DefaultUsername: "administrator", DefaultPassword: "Password1",
-		// A failed logon here increments the real administrator account's
-		// lockout counter on the domain controller.
+		// No default credential: a failed logon for a real account, such as
+		// administrator, increments its lockout counter on the domain
+		// controller, so the probe uses a principal that cannot exist.
 		SkipDefaultCredProbe: true,
 	},
-	"kerberos-enum": {
-		DefaultPort: 88, Handler: KerberosEnumHandler, DefaultUsername: "administrator", DefaultPassword: "",
-		EnumOnly: true,
-	},
+	"kerberos-enum": {DefaultPort: 88, Handler: KerberosEnumHandler, EnumOnly: true},
 	"influxdb": {
 		DefaultPort: 8086, Handler: InfluxDBHandler, DefaultUsername: "admin", DefaultPassword: "admin",
 		VulnChecks: []VulnCheck{
@@ -268,7 +265,7 @@ var Modules = map[string]Module{
 		},
 	},
 	"smtp":      {DefaultPort: 25, Handler: SMTPHandler, DefaultUsername: "admin", DefaultPassword: "admin"},
-	"smtp-enum": {DefaultPort: 25, Handler: SMTPEnumHandler, DefaultUsername: "admin", DefaultPassword: "", EnumOnly: true},
+	"smtp-enum": {DefaultPort: 25, Handler: SMTPEnumHandler, EnumOnly: true},
 	"snmp": {
 		DefaultPort: 161, Handler: SNMPHandler, DefaultUsername: "", DefaultPassword: "public",
 		VulnChecks: []VulnCheck{

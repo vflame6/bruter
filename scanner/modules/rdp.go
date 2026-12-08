@@ -23,8 +23,7 @@ const (
 	tpktVersion = 3
 
 	// RDP Negotiation Request types
-	typeRDPNegReq byte   = 0x01
-	protoNLA      uint32 = 0x03 // TLS + CredSSP
+	typeRDPNegReq byte = 0x01
 
 	// RDP Negotiation Response types
 	typeRDPNegRsp  byte = 0x02
@@ -32,14 +31,11 @@ const (
 
 	// NTLM message types
 	ntlmNegotiate    uint32 = 1
-	ntlmChallenge    uint32 = 2
 	ntlmAuthenticate uint32 = 3
 
 	// NTLM negotiate flags
 	ntlmNegUnicode      uint32 = 0x00000001
 	ntlmNegNTLM         uint32 = 0x00000200
-	ntlmNegSeal         uint32 = 0x00000020
-	ntlmNegSign         uint32 = 0x00000010
 	ntlmReqTarget       uint32 = 0x00000004
 	ntlmNegAlwaysSign   uint32 = 0x00008000
 	ntlmNegExtendedSess uint32 = 0x00080000
@@ -102,7 +98,7 @@ func RDPHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout tim
 	defer func() { _ = tlsConn.Close() }()
 
 	// Step 5: CredSSP/NTLM authentication
-	return credSSPAuth(tlsConn, domain, username, credential.Password, timeout)
+	return credSSPAuth(tlsConn, domain, username, credential.Password)
 }
 
 // sendX224ConnReq sends an X.224 Connection Request with RDP Negotiation Request for NLA
@@ -176,7 +172,7 @@ func readX224ConnConfirm(conn net.Conn) (bool, error) {
 }
 
 // credSSPAuth performs CredSSP authentication using NTLM
-func credSSPAuth(conn net.Conn, domain, username, password string, timeout time.Duration) (bool, error) {
+func credSSPAuth(conn net.Conn, domain, username, password string) (bool, error) {
 	// Send TSRequest with NTLM Negotiate
 	negMsg := buildNTLMNegotiate()
 	tsReq := buildTSRequest(1, negMsg, nil)

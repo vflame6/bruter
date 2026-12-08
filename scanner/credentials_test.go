@@ -1,0 +1,192 @@
+package scanner
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"testing"
+
+	"github.com/vflame6/bruter/scanner/modules"
+	"github.com/vflame6/bruter/wordlists"
+)
+
+// writeList writes a wordlist file and returns its path.
+func writeList(t *testing.T, name, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write %s: %v", name, err)
+	}
+	return path
+}
+
+func pair(username, password string) modules.Credential {
+	return modules.Credential{Username: username, Password: password}
+}
+
+// loaded runs loadCredentials on the given options and returns them.
+func loaded(opts Options) *Options {
+	s := newTestScanner(&opts)
+	s.loadCredentials()
+	return s.Opts
+}
+
+func TestLoadCredentialsReadsFilesAndLiterals(t *testing.T) {
+	users := writeList(t, "users.txt", "root\nadmin\n")
+	passwords := writeList(t, "passwords.txt", "toor\nhunter2\n")
+
+	fromFiles := loaded(Options{Usernames: users, Passwords: passwords})
+	if want := []string{"root", "admin"}; !reflect.DeepEqual(fromFiles.UsernameList, want) {
+		t.Errorf("usernames from a file = %v, want %v", fromFiles.UsernameList, want)
+	}
+	if want := []string{"toor", "hunter2"}; !reflect.DeepEqual(fromFiles.PasswordList, want) {
+		t.Errorf("passwords from a file = %v, want %v", fromFiles.PasswordList, want)
+	}
+
+	// A value that names no file is the credential itself.
+	literal := loaded(Options{Usernames: "root", Passwords: "toor"})
+	if want := []string{"root"}; !reflect.DeepEqual(literal.UsernameList, want) {
+		t.Errorf("literal username = %v, want %v", literal.UsernameList, want)
+	}
+	if want := []string{"toor"}; !reflect.DeepEqual(literal.PasswordList, want) {
+		t.Errorf("literal password = %v, want %v", literal.PasswordList, want)
+	}
+}
+
+func TestLoadCredentialsAppendsBuiltInsAfterTheSuppliedOnes(t *testing.T) {
+	opts := loaded(Options{Usernames: "svc-backup", Passwords: "Winter2026", Defaults: true})
+
+	wantUsers := slices.Concat([]string{"svc-backup"}, wordlists.DefaultUsernames)
+	if !reflect.DeepEqual(opts.UsernameList, wantUsers) {
+		t.Errorf("usernames = %d entries starting %v, want the supplied one followed by the %d built-ins",
+			len(opts.UsernameList), head(opts.UsernameList), len(wordlists.DefaultUsernames))
+	}
+	wantPasswords := slices.Concat([]string{"Winter2026"}, wordlists.DefaultPasswords)
+	if !reflect.DeepEqual(opts.PasswordList, wantPasswords) {
+		t.Errorf("passwords = %d entries starting %v, want the supplied one followed by the %d built-ins",
+			len(opts.PasswordList), head(opts.PasswordList), len(wordlists.DefaultPasswords))
+	}
+}
+
+func head(list []string) []string {
+	if len(list) > 3 {
+		return list[:3]
+	}
+	return list
+}
+
+func TestLoadCredentialsParsesComboLines(t *testing.T) {
+	combo := writeList(t, "combo.txt", "root:toor\nno-separator\nadmin:pa:ss\n:onlypass\nuser:\n")
+
+	opts := loaded(Options{Combo: combo})
+
+	// Only the first colon separates, so a password may contain one; a line
+	// with no colon at all is not a pair.
+	want := []modules.Credential{
+		pair("root", "toor"),
+		pair("admin", "pa:ss"),
+		pair("", "onlypass"),
+		pair("user", ""),
+	}
+	if !reflect.DeepEqual(opts.ComboList, want) {
+		t.Errorf("combo pairs = %+v, want %+v", opts.ComboList, want)
+	}
+}
+
+func TestLoadCredentialsPutsMutationsAheadOfTheComboFile(t *testing.T) {
+	combo := writeList(t, "combo.txt", "svc:Winter2026\n")
+
+	opts := loaded(Options{
+		Usernames: writeList(t, "users.txt", "root\nadmin\n"),
+		Combo:     combo,
+		Blank:     true, UserAsPass: true, Reversed: true,
+	})
+
+	want := []modules.Credential{
+		pair("root", ""), pair("root", "root"), pair("root", "toor"),
+		pair("admin", ""), pair("admin", "admin"), pair("admin", "nimda"),
+		pair("svc", "Winter2026"),
+	}
+	if !reflect.DeepEqual(opts.ComboList, want) {
+		t.Errorf("combo pairs = %+v, want %+v", opts.ComboList, want)
+	}
+}
+
+func TestLoadCredentialsTreatsSSHKeyPasswordsAsKeyFiles(t *testing.T) {
+	key := writeList(t, "id_test", "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n")
+	keyList := writeList(t, "keys.txt", "/keys/a\n/keys/b\n")
+
+	// A key file is one credential: the path, not its lines.
+	single := loaded(Options{Command: "sshkey", Usernames: "root", Passwords: key})
+	if want := []string{key}; !reflect.DeepEqual(single.PasswordList, want) {
+		t.Errorf("key file loaded as %v, want %v", single.PasswordList, want)
+	}
+
+	// Any other file is a list of key paths.
+	list := loaded(Options{Command: "sshkey", Usernames: "root", Passwords: keyList})
+	if want := []string{"/keys/a", "/keys/b"}; !reflect.DeepEqual(list.PasswordList, want) {
+		t.Errorf("key list loaded as %v, want %v", list.PasswordList, want)
+	}
+
+	// --defaults adds the embedded known-bad keys, not the password wordlist.
+	withDefaults := loaded(Options{Command: "sshkey", Usernames: "root", Passwords: key, Defaults: true})
+	wantKeys := slices.Concat([]string{key}, wordlists.DefaultSSHKeys)
+	if !reflect.DeepEqual(withDefaults.PasswordList, wantKeys) {
+		t.Errorf("sshkey with defaults loaded %d entries, want the key file followed by %d embedded keys",
+			len(withDefaults.PasswordList), len(wordlists.DefaultSSHKeys))
+	}
+}
+
+// TestLoadCredentialsIsTheSameInVulnsOnlyMode: --vulns without --defaults skips
+// the wordlist pass, but what it loads has to match every other mode, because
+// the dashboard and the probe read the same lists.
+func TestLoadCredentialsIsTheSameInVulnsOnlyMode(t *testing.T) {
+	key := writeList(t, "id_test", "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n")
+	combo := writeList(t, "combo.txt", "svc:Winter2026\n")
+
+	base := Options{Command: "sshkey", Usernames: "root", Passwords: key, Combo: combo, Blank: true}
+	plain := loaded(base)
+
+	vulnsOnly := base
+	vulnsOnly.Vulns = true
+	got := loaded(vulnsOnly)
+
+	if !reflect.DeepEqual(got.UsernameList, plain.UsernameList) {
+		t.Errorf("usernames = %v, want %v", got.UsernameList, plain.UsernameList)
+	}
+	if !reflect.DeepEqual(got.PasswordList, plain.PasswordList) {
+		t.Errorf("passwords = %v, want %v", got.PasswordList, plain.PasswordList)
+	}
+	if !reflect.DeepEqual(got.ComboList, plain.ComboList) {
+		t.Errorf("combo pairs = %+v, want %+v", got.ComboList, plain.ComboList)
+	}
+}
+
+func TestBuildPasswordListsKeepsKeysAndPasswordsApart(t *testing.T) {
+	key := writeList(t, "id_test", "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n")
+
+	// In all mode one -p value serves every module: password modules read it
+	// as a wordlist, sshkey reads it as a key file.
+	s := newTestScanner(&Options{Passwords: key, Defaults: true})
+	s.loadCredentials()
+	passwords, keys := s.buildPasswordLists()
+
+	keyLines := []string{"-----BEGIN OPENSSH PRIVATE KEY-----", "AAAA", "-----END OPENSSH PRIVATE KEY-----"}
+	if want := slices.Concat(keyLines, wordlists.DefaultPasswords); !reflect.DeepEqual(passwords, want) {
+		t.Errorf("password list has %d entries starting %v, want the file's lines followed by the built-ins", len(passwords), head(passwords))
+	}
+	if want := slices.Concat([]string{key}, wordlists.DefaultSSHKeys); !reflect.DeepEqual(keys, want) {
+		t.Errorf("key list has %d entries, want the key file followed by %d embedded keys", len(keys), len(wordlists.DefaultSSHKeys))
+	}
+	if !reflect.DeepEqual(s.Opts.PasswordList, passwords) {
+		t.Error("Options.PasswordList, which the dashboard counts, does not match the password list")
+	}
+
+	// Nothing supplied and no defaults: both lists are empty.
+	empty := newTestScanner(&Options{})
+	empty.loadCredentials()
+	if passwords, keys := empty.buildPasswordLists(); len(passwords) != 0 || len(keys) != 0 {
+		t.Errorf("with no -p and no --defaults got %d passwords and %d keys, want none", len(passwords), len(keys))
+	}
+}

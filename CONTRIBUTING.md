@@ -143,8 +143,10 @@ Add an entry to `Modules` in `scanner/modules/modules.go`:
 },
 ```
 
-`DefaultUsername` / `DefaultPassword` are what the help text and the single-pair
-smoke path use. Two optional fields add more value than a wordlist ever will:
+`DefaultUsername` / `DefaultPassword` are the pair the reachability probe tries
+first; if it works, it is reported as a finding. Leave them out for a module
+that sets `EnumOnly` or `SkipDefaultCredProbe`, which never submits them. Two
+optional fields add more value than a wordlist ever will:
 
 ```go
 "example": {

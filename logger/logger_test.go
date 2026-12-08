@@ -2,321 +2,281 @@ package logger
 
 import (
 	"bytes"
-	"strings"
+	"errors"
+	"os"
+	"os/exec"
+	"regexp"
 	"testing"
 )
 
-func TestNew_BothQuietAndDebug_ReturnsError(t *testing.T) {
-	_, err := New(true, true)
-	if err == nil {
-		t.Error("Expected error when both quiet and debug are true, got nil")
+// stamp matches the timestamp debug mode puts in front of a line.
+var stamp = regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} `)
+
+// normalized replaces a leading timestamp with "<ts> " so the rest of the line
+// can be compared exactly.
+func normalized(s string) string {
+	return stamp.ReplaceAllString(s, "<ts> ")
+}
+
+// The three modes a logger can be built in. Quiet and debug together is
+// rejected by New.
+var modes = []struct {
+	name         string
+	quiet, debug bool
+}{
+	{"quiet", true, false},
+	{"normal", false, false},
+	{"debug", false, true},
+}
+
+// capture returns a logger in the given mode that writes to a buffer.
+func capture(t *testing.T, quiet, debug bool) (*Logger, *bytes.Buffer) {
+	t.Helper()
+	l, err := New(quiet, debug)
+	if err != nil {
+		t.Fatalf("New(%v, %v): %v", quiet, debug, err)
+	}
+	buf := &bytes.Buffer{}
+	l.SetOutput(buf)
+	return l, buf
+}
+
+func TestNewRejectsQuietAndDebugTogether(t *testing.T) {
+	if _, err := New(true, true); err == nil {
+		t.Error("New(true, true) returned no error")
+	}
+	if err := Init(true, true); err == nil {
+		t.Error("Init(true, true) returned no error")
 	}
 }
 
-func TestNew_ValidConfigurations(t *testing.T) {
-	tests := []struct {
-		name  string
-		quiet bool
-		debug bool
-	}{
-		{"neither", false, false},
-		{"quiet only", true, false},
-		{"debug only", false, true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			l, err := New(tt.quiet, tt.debug)
-			if err != nil {
-				t.Errorf("Unexpected error: %v", err)
-			}
-			if l == nil {
-				t.Error("Expected logger instance, got nil")
+func TestIsQuietReportsTheMode(t *testing.T) {
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			l, _ := capture(t, mode.quiet, mode.debug)
+			if got := l.IsQuiet(); got != mode.quiet {
+				t.Errorf("IsQuiet() = %v, want %v", got, mode.quiet)
 			}
 		})
 	}
 }
 
-func TestInit_BothQuietAndDebug_ReturnsError(t *testing.T) {
-	err := Init(true, true)
-	if err == nil {
-		t.Error("Expected error when both quiet and debug are true, got nil")
+// TestLineFormatPerLevelAndMode pins the exact line each level writes in each
+// mode. An empty string means the level prints nothing in that mode.
+func TestLineFormatPerLevelAndMode(t *testing.T) {
+	levels := []struct {
+		name string
+		emit func(l *Logger)
+		want map[string]string
+	}{
+		{
+			name: "Infof",
+			emit: func(l *Logger) { l.Infof("found %d hosts", 3) },
+			want: map[string]string{
+				"quiet":  "",
+				"normal": "[*] found 3 hosts\n",
+				"debug":  "<ts> [*] found 3 hosts\n",
+			},
+		},
+		{
+			name: "Debugf",
+			emit: func(l *Logger) { l.Debugf("dialing %s", "192.0.2.1") },
+			want: map[string]string{
+				"quiet":  "",
+				"normal": "",
+				"debug":  "<ts> [DEBUG] dialing 192.0.2.1\n",
+			},
+		},
+		{
+			name: "Success",
+			emit: func(l *Logger) { l.Success("port ", 22) },
+			want: map[string]string{
+				"quiet":  "port 22\n",
+				"normal": "[+] port 22\n",
+				"debug":  "<ts> [+] port 22\n",
+			},
+		},
+		{
+			name: "Successf",
+			emit: func(l *Logger) { l.Successf("%s:%s", "root", "toor") },
+			want: map[string]string{
+				"quiet":  "root:toor\n",
+				"normal": "[+] root:toor\n",
+				"debug":  "<ts> [+] root:toor\n",
+			},
+		},
+		{
+			name: "Failf",
+			emit: func(l *Logger) { l.Failf("gave up on %s", "host") },
+			want: map[string]string{
+				"quiet":  "gave up on host\n",
+				"normal": "[-] gave up on host\n",
+				"debug":  "<ts> [-] gave up on host\n",
+			},
+		},
+	}
+
+	for _, level := range levels {
+		for _, mode := range modes {
+			t.Run(level.name+"/"+mode.name, func(t *testing.T) {
+				l, buf := capture(t, mode.quiet, mode.debug)
+				level.emit(l)
+				if got := normalized(buf.String()); got != level.want[mode.name] {
+					t.Errorf("wrote %q, want %q", got, level.want[mode.name])
+				}
+			})
+		}
 	}
 }
 
-func TestLogger_QuietMode(t *testing.T) {
-	l, _ := New(true, false)
-	buf := &bytes.Buffer{}
-	l.SetOutput(buf)
-
-	// Info should be suppressed
-	l.Info("info message")
-	if buf.Len() > 0 {
-		t.Errorf("Info should be suppressed in quiet mode, got: %s", buf.String())
+// TestVerbosefFollowsItsOwnSwitch: verbose output is governed by SetVerbose
+// alone, so it prints in quiet mode too, and only debug mode adds a timestamp.
+func TestVerbosefFollowsItsOwnSwitch(t *testing.T) {
+	want := map[string]string{
+		"quiet":  "[VERBOSE] ssh root:toor -> FAIL\n",
+		"normal": "[VERBOSE] ssh root:toor -> FAIL\n",
+		"debug":  "<ts> [VERBOSE] ssh root:toor -> FAIL\n",
 	}
 
-	// Debug should be suppressed
-	l.Debug("debug message")
-	if buf.Len() > 0 {
-		t.Errorf("Debug should be suppressed in quiet mode, got: %s", buf.String())
-	}
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			l, buf := capture(t, mode.quiet, mode.debug)
 
-	// Success should print without prefix
-	buf.Reset()
-	l.Success("success message")
-	output := buf.String()
-	if !strings.Contains(output, "success message") {
-		t.Errorf("Success message not found in output: %s", output)
-	}
-	if strings.Contains(output, "[+]") {
-		t.Errorf("Success should not have prefix in quiet mode: %s", output)
-	}
-	if strings.Contains(output, "[") {
-		t.Errorf("Success should not have timestamp in quiet mode: %s", output)
-	}
-}
+			l.Verbosef("%s %s -> %s", "ssh", "root:toor", "FAIL")
+			if buf.Len() > 0 {
+				t.Fatalf("wrote %q before verbose was enabled", buf.String())
+			}
 
-func TestLogger_DebugMode(t *testing.T) {
-	l, _ := New(false, true)
-	buf := &bytes.Buffer{}
-	l.SetOutput(buf)
+			l.SetVerbose(true)
+			l.Verbosef("%s %s -> %s", "ssh", "root:toor", "FAIL")
+			if got := normalized(buf.String()); got != want[mode.name] {
+				t.Errorf("wrote %q, want %q", got, want[mode.name])
+			}
 
-	// Debug should print with [DEBUG] prefix
-	l.Debug("debug message")
-	output := buf.String()
-	if !strings.Contains(output, "[DEBUG]") {
-		t.Errorf("Debug should have [DEBUG] prefix: %s", output)
-	}
-	if !strings.Contains(output, "debug message") {
-		t.Errorf("Debug message not found in output: %s", output)
-	}
-
-	// Info should print with [*] prefix
-	buf.Reset()
-	l.Info("info message")
-	output = buf.String()
-	if !strings.Contains(output, "[*]") {
-		t.Errorf("Info should have [*] prefix: %s", output)
-	}
-
-	// Success should print with [+] prefix
-	buf.Reset()
-	l.Success("success message")
-	output = buf.String()
-	if !strings.Contains(output, "[+]") {
-		t.Errorf("Success should have [+] prefix: %s", output)
+			buf.Reset()
+			l.SetVerbose(false)
+			l.Verbosef("%s %s -> %s", "ssh", "root:toor", "FAIL")
+			if buf.Len() > 0 {
+				t.Errorf("wrote %q after verbose was disabled", buf.String())
+			}
+		})
 	}
 }
 
-func TestLogger_NormalMode(t *testing.T) {
-	l, _ := New(false, false)
-	buf := &bytes.Buffer{}
-	l.SetOutput(buf)
+// TestProgressClearerRunsBeforeEachPrintedLine: the clearer erases the live
+// status line, so it has to run before the text is written, and it must not
+// run for output that is suppressed (that would make the status line flicker
+// for nothing).
+func TestProgressClearerRunsBeforeEachPrintedLine(t *testing.T) {
+	l, buf := capture(t, false, false) // normal mode: Debugf prints nothing
+	l.SetProgressClearer(func() { buf.WriteString("<clear>") })
 
-	// Debug should be suppressed in normal mode
-	l.Debug("debug message")
-	if buf.Len() > 0 {
-		t.Errorf("Debug should be suppressed in normal mode, got: %s", buf.String())
+	l.Infof("one")
+	l.Success("two")
+	l.Successf("three")
+	l.Failf("four")
+	l.Debugf("suppressed in normal mode")
+	l.Verbosef("suppressed while verbose is off")
+
+	want := "<clear>[*] one\n<clear>[+] two\n<clear>[+] three\n<clear>[-] four\n"
+	if got := buf.String(); got != want {
+		t.Errorf("wrote %q, want %q", got, want)
 	}
 
-	// Info should print with [*] prefix and timestamp
+	// Removing the clearer must leave logging working.
 	buf.Reset()
-	l.Info("info message")
-	output := buf.String()
-	if !strings.Contains(output, "[*]") {
-		t.Errorf("Info should have [*] prefix: %s", output)
-	}
-	if !strings.Contains(output, "info message") {
-		t.Errorf("Info message not found in output: %s", output)
-	}
-
-	// Success should print with [+] prefix and timestamp
-	buf.Reset()
-	l.Success("success message")
-	output = buf.String()
-	if !strings.Contains(output, "[+]") {
-		t.Errorf("Success should have [+] prefix: %s", output)
+	l.SetProgressClearer(nil)
+	l.Infof("five")
+	if got := buf.String(); got != "[*] five\n" {
+		t.Errorf("wrote %q after the clearer was removed, want %q", got, "[*] five\n")
 	}
 }
 
-func TestLogger_FormattedMethods(t *testing.T) {
-	l, _ := New(false, true)
-	buf := &bytes.Buffer{}
-	l.SetOutput(buf)
+// TestPackageFunctionsUseTheLoggerInitInstalled covers the package-level
+// functions, which is what the rest of the program calls.
+func TestPackageFunctionsUseTheLoggerInitInstalled(t *testing.T) {
+	previous := defaultLogger
+	t.Cleanup(func() { defaultLogger = previous })
 
-	l.Infof("count: %d", 42)
-	if !strings.Contains(buf.String(), "count: 42") {
-		t.Errorf("Infof formatting failed: %s", buf.String())
+	if err := Init(false, true); err != nil {
+		t.Fatalf("Init: %v", err)
 	}
-
-	buf.Reset()
-	l.Debugf("name: %s", "test")
-	if !strings.Contains(buf.String(), "name: test") {
-		t.Errorf("Debugf formatting failed: %s", buf.String())
-	}
-
-	buf.Reset()
-	l.Successf("processed %d items", 100)
-	if !strings.Contains(buf.String(), "processed 100 items") {
-		t.Errorf("Successf formatting failed: %s", buf.String())
-	}
-}
-
-func TestLogger_TimestampFormat(t *testing.T) {
-	// Timestamps only appear in debug mode
-	l, _ := New(false, true)
-	buf := &bytes.Buffer{}
-	l.SetOutput(buf)
-
-	l.Info("test")
-	output := buf.String()
-
-	// Check timestamp format (YYYY-MM-DD HH:MM:SS)
-	// Example: 2024-01-15 10:30:45
-	if len(output) < 19 {
-		t.Fatalf("Output too short to contain timestamp: %q", output)
-	}
-
-	// Verify timestamp structure
-	timestampPart := output[:19]
-	if timestampPart[4] != '-' || timestampPart[7] != '-' ||
-		timestampPart[10] != ' ' || timestampPart[13] != ':' || timestampPart[16] != ':' {
-		t.Errorf("Invalid timestamp format: %s", timestampPart)
-	}
-}
-
-func TestLogger_NormalModeNoTimestamp(t *testing.T) {
-	// Normal mode (non-debug) should not include timestamps
-	l, _ := New(false, false)
-	buf := &bytes.Buffer{}
-	l.SetOutput(buf)
-
-	l.Info("test")
-	output := buf.String()
-
-	if !strings.HasPrefix(output, "[*]") {
-		t.Errorf("Normal mode should start with prefix, not timestamp: %q", output)
-	}
-}
-
-func TestGlobalFunctions(t *testing.T) {
-	// Initialize global logger
-	err := Init(false, true)
-	if err != nil {
-		t.Fatalf("Failed to init logger: %v", err)
-	}
-
 	buf := &bytes.Buffer{}
 	SetOutput(buf)
+	SetVerbose(true)
+	cleared := 0
+	SetProgressClearer(func() { cleared++ })
 
-	Info("global info")
-	if !strings.Contains(buf.String(), "global info") {
-		t.Errorf("Global Info failed: %s", buf.String())
+	calls := []struct {
+		name string
+		emit func()
+		want string
+	}{
+		{"Infof", func() { Infof("a %d", 1) }, "<ts> [*] a 1\n"},
+		{"Debugf", func() { Debugf("b %d", 2) }, "<ts> [DEBUG] b 2\n"},
+		{"Success", func() { Success("c ", 3) }, "<ts> [+] c 3\n"},
+		{"Successf", func() { Successf("d %d", 4) }, "<ts> [+] d 4\n"},
+		{"Failf", func() { Failf("e %d", 5) }, "<ts> [-] e 5\n"},
+		{"Verbosef", func() { Verbosef("f %d", 6) }, "<ts> [VERBOSE] f 6\n"},
+	}
+	for _, call := range calls {
+		buf.Reset()
+		call.emit()
+		if got := normalized(buf.String()); got != call.want {
+			t.Errorf("%s wrote %q, want %q", call.name, got, call.want)
+		}
+	}
+	if cleared != len(calls) {
+		t.Errorf("the progress clearer ran %d time(s) for %d lines", cleared, len(calls))
+	}
+	if IsQuiet() {
+		t.Error("IsQuiet() = true after Init(false, true)")
 	}
 
-	buf.Reset()
-	Debug("global debug")
-	if !strings.Contains(buf.String(), "global debug") {
-		t.Errorf("Global Debug failed: %s", buf.String())
+	if err := Init(true, false); err != nil {
+		t.Fatalf("Init: %v", err)
 	}
-
-	buf.Reset()
-	Success("global success")
-	if !strings.Contains(buf.String(), "global success") {
-		t.Errorf("Global Success failed: %s", buf.String())
-	}
-}
-
-// --- Verbose mode tests ---
-
-func TestVerbosef_SuppressedWhenNotEnabled(t *testing.T) {
-	l, _ := New(false, false)
-	buf := &bytes.Buffer{}
-	l.SetOutput(buf)
-
-	// verbose NOT enabled — nothing should be printed
-	l.Verbosef("should not appear: %s", "hidden")
-
-	if buf.Len() > 0 {
-		t.Errorf("Verbosef should not print when verbose=false, got: %s", buf.String())
-	}
-}
-
-func TestVerbosef_PrintsWhenEnabled(t *testing.T) {
-	l, _ := New(false, false)
-	buf := &bytes.Buffer{}
-	l.SetOutput(buf)
-	l.SetVerbose(true)
-
-	l.Verbosef("attempt: %s -> %s", "user", "pass")
-	output := buf.String()
-
-	if !strings.Contains(output, "attempt: user -> pass") {
-		t.Errorf("Verbosef message not found in output: %s", output)
-	}
-	if !strings.Contains(output, "[VERBOSE]") {
-		t.Errorf("Verbosef should have [VERBOSE] prefix: %s", output)
+	if !IsQuiet() {
+		t.Error("IsQuiet() = false after Init(true, false)")
 	}
 }
 
-func TestVerbosef_TimestampFormat(t *testing.T) {
-	// Timestamps only appear in debug mode
-	l, _ := New(false, true)
-	buf := &bytes.Buffer{}
-	l.SetOutput(buf)
-	l.SetVerbose(true)
+// Fatal ends the process, so it is exercised in a child: the test binary
+// re-runs itself with fatalModeEnv set, and TestMain turns that run into a
+// single Fatal call.
+const fatalModeEnv = "BRUTER_LOGGER_FATAL_MODE"
 
-	l.Verbosef("ts test")
-	output := buf.String()
-
-	// Timestamp must be at the start: "2006-01-02 15:04:05"
-	if len(output) < 19 {
-		t.Fatalf("Output too short for timestamp: %q", output)
+func TestMain(m *testing.M) {
+	if mode := os.Getenv(fatalModeEnv); mode != "" {
+		if err := Init(mode == "quiet", mode == "debug"); err != nil {
+			panic(err)
+		}
+		Fatal("cannot open ", "wordlist")
+		os.Exit(0) // unreachable when Fatal behaves
 	}
-	ts := output[:19]
-	if ts[4] != '-' || ts[7] != '-' || ts[10] != ' ' || ts[13] != ':' || ts[16] != ':' {
-		t.Errorf("Timestamp format wrong, got: %q", ts)
-	}
+	os.Exit(m.Run())
 }
 
-func TestVerbosef_IndependentOfQuietMode(t *testing.T) {
-	// verbose should still work even in quiet mode
-	l, _ := New(true, false) // quiet=true
-	buf := &bytes.Buffer{}
-	l.SetOutput(buf)
-	l.SetVerbose(true)
-
-	l.Verbosef("quiet+verbose: %d", 42)
-	output := buf.String()
-
-	if !strings.Contains(output, "quiet+verbose: 42") {
-		t.Errorf("Verbosef should print even in quiet mode when verbose=true, got: %s", output)
-	}
-}
-
-func TestSetVerbose_Toggle(t *testing.T) {
-	l, _ := New(false, false)
-	buf := &bytes.Buffer{}
-	l.SetOutput(buf)
-
-	// disabled by default
-	l.Verbosef("off")
-	if buf.Len() > 0 {
-		t.Errorf("should be silent initially, got: %s", buf.String())
+func TestFatalWritesTheLineAndExitsNonZero(t *testing.T) {
+	want := map[string]string{
+		"quiet":  "cannot open wordlist\n",
+		"normal": "[FATAL] cannot open wordlist\n",
+		"debug":  "<ts> [FATAL] cannot open wordlist\n",
 	}
 
-	// enable
-	l.SetVerbose(true)
-	l.Verbosef("on")
-	if !strings.Contains(buf.String(), "on") {
-		t.Errorf("should print after SetVerbose(true), got: %s", buf.String())
-	}
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0])
+			cmd.Env = append(os.Environ(), fatalModeEnv+"="+mode.name)
+			out, err := cmd.Output()
 
-	// disable again
-	buf.Reset()
-	l.SetVerbose(false)
-	l.Verbosef("off-again")
-	if buf.Len() > 0 {
-		t.Errorf("should be silent after SetVerbose(false), got: %s", buf.String())
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+				t.Fatalf("exit = %v, want status 1 (stdout %q)", err, out)
+			}
+			if got := normalized(string(out)); got != want[mode.name] {
+				t.Errorf("wrote %q, want %q", got, want[mode.name])
+			}
+		})
 	}
 }

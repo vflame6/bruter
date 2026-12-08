@@ -73,7 +73,7 @@ func SMTPHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout ti
 	if !target.Encryption {
 		if ok, _ := client.Extension("STARTTLS"); ok {
 			tlsCfg := &tls.Config{
-				InsecureSkipVerify: true, //nolint:gosec
+				InsecureSkipVerify: true,
 				ServerName:         host,
 			}
 			_ = client.StartTLS(tlsCfg) // best-effort; don't fail if unavailable
@@ -127,7 +127,7 @@ func SMTPHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout ti
 	if !target.Encryption {
 		if ok, _ := client2.Extension("STARTTLS"); ok {
 			tlsCfg := &tls.Config{
-				InsecureSkipVerify: true, //nolint:gosec
+				InsecureSkipVerify: true,
 				ServerName:         host,
 			}
 			_ = client2.StartTLS(tlsCfg)

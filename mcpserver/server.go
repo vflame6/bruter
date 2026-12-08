@@ -45,6 +45,18 @@ lockout counter: use spray with max_attempts_per_user rather than run_module.`
 // in and out must be the real stdio streams, captured before anything else is
 // allowed to write to them: the protocol shares the stream with nothing.
 func Serve(ctx context.Context, version string, scope *Scope, in io.ReadCloser, out io.WriteCloser) error {
+	session, err := newServer(version, scope).Connect(ctx, &mcp.IOTransport{Reader: in, Writer: out}, nil)
+	if err != nil {
+		return fmt.Errorf("mcp connect: %w", err)
+	}
+	return session.Wait()
+}
+
+// newServer builds the server and registers its tools. The tools that put
+// traffic on the wire are registered only when the operator supplied a scope:
+// with a nil scope they do not exist, so a client cannot be talked into
+// calling them.
+func newServer(version string, scope *Scope) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:        "bruter",
 		Title:       "bruter network credential testing",
@@ -59,12 +71,7 @@ func Serve(ctx context.Context, version string, scope *Scope, in io.ReadCloser, 
 	if scope != nil {
 		registerActiveTools(server, scope)
 	}
-
-	session, err := server.Connect(ctx, &mcp.IOTransport{Reader: in, Writer: out}, nil)
-	if err != nil {
-		return fmt.Errorf("mcp connect: %w", err)
-	}
-	return session.Wait()
+	return server
 }
 
 func readOnly() *mcp.ToolAnnotations {
@@ -170,7 +177,7 @@ func registerReadOnlyTools(server *mcp.Server, scope *Scope) {
 			return nil, parseScanOutput{}, fmt.Errorf("read %s: %w", in.Path, err)
 		}
 
-		targets, err := parser.ParseFile(in.Path, parser.FormatUnknown)
+		targets, err := parser.ParseFile(in.Path, format)
 		if err != nil {
 			return nil, parseScanOutput{}, err
 		}
@@ -245,7 +252,6 @@ type runOutput struct {
 	Attempts    int64           `json:"attempts"`
 	Found       []credentialHit `json:"found"`
 	TimedOut    bool            `json:"timed_out"`
-	Rounds      int             `json:"rounds,omitempty"`
 	Explanation string          `json:"explanation,omitempty"`
 }
 

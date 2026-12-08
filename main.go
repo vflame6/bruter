@@ -534,13 +534,13 @@ func main() {
 	switch {
 	case stdinMode:
 		// stdin mode: read targets from pipe and auto-route to modules
-		err = s.RunStdinWithResults(ctx, os.Stdin)
+		err = s.RunStdin(ctx, os.Stdin)
 		if err != nil {
 			logger.Fatal(err)
 		}
 	case nmapMode:
 		// nmap mode: parse nmap output and run matching modules
-		err = s.RunNmapWithResults(ctx, *nmapFlag)
+		err = s.RunNmap(ctx, *nmapFlag)
 		if err != nil {
 			logger.Fatal(err)
 		}
@@ -551,7 +551,6 @@ func main() {
 			logger.Fatal(err)
 		}
 
-		s.Stop()
 		if !*quietFlag {
 			logger.Infof("finished spraying %s module", command)
 		}
@@ -562,8 +561,6 @@ func main() {
 			logger.Fatal(err)
 		}
 
-		// finish the execution
-		s.Stop()
 		// show which module is done its execution
 		if !*quietFlag {
 			logger.Infof("finished execution of %s module", command)

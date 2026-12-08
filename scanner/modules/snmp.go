@@ -17,7 +17,7 @@ import (
 func SNMPHandler(ctx context.Context, _ *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
 	g := &gosnmp.GoSNMP{
 		Target:    target.IP.String(),
-		Port:      uint16(target.Port), //nolint:gosec // port fits in uint16 by construction
+		Port:      uint16(target.Port), // port fits in uint16 by construction
 		Community: credential.Password,
 		Version:   gosnmp.Version2c,
 		Timeout:   timeout,

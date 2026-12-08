@@ -17,7 +17,6 @@ type nexposeNode struct {
 type nexposeEndpoint struct {
 	Port     string           `xml:"port,attr"`
 	Status   string           `xml:"status,attr"`
-	Protocol string           `xml:"protocol,attr"`
 	Services []nexposeService `xml:"services>service"`
 }
 

@@ -47,9 +47,6 @@ func ParseGNMAP(path string) ([]Target, error) {
 
 		// Extract ports section: everything after "Ports: " until next tab-delimited section
 		portsIdx := strings.Index(line, "Ports:")
-		if portsIdx < 0 {
-			continue
-		}
 		portsSection := line[portsIdx+len("Ports:"):]
 		// Trim at next section (tab-delimited)
 		if tabIdx := strings.Index(portsSection, "\t"); tabIdx >= 0 {

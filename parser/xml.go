@@ -28,10 +28,9 @@ type nmapPorts struct {
 }
 
 type nmapPort struct {
-	Protocol string      `xml:"protocol,attr"`
-	PortID   int         `xml:"portid,attr"`
-	State    nmapState   `xml:"state"`
-	Service  nmapService `xml:"service"`
+	PortID  int         `xml:"portid,attr"`
+	State   nmapState   `xml:"state"`
+	Service nmapService `xml:"service"`
 }
 
 type nmapState struct {

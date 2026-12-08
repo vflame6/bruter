@@ -45,7 +45,7 @@ func CobaltStrikeHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, ti
 	buf[1] = 0x00
 	buf[2] = 0xBE
 	buf[3] = 0xEF
-	buf[4] = byte(len(pass)) //nolint:gosec // max 256, fits in uint8
+	buf[4] = byte(len(pass)) // the protocol carries the length in one byte
 	copy(buf[5:], pass)
 	// Remaining bytes (buf[5+len(pass):]) are already zero from var declaration.
 
@@ -56,7 +56,7 @@ func CobaltStrikeHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, ti
 	// Read 4-byte server response.
 	var resp [4]byte
 	if _, err = io.ReadFull(conn, resp[:]); err != nil {
-		return false, nil //nolint:nilerr // closed/short read = wrong password
+		return false, nil // closed/short read = wrong password
 	}
 
 	// [0x00, 0x00, 0xCA, 0xFE] = success

@@ -236,7 +236,7 @@ func buildDigestAuth(challenge, username, password, method, uri string) (string,
 
 	ha1 := utils.MD5Hex(username + ":" + realm + ":" + password)
 	ha2 := utils.MD5Hex(method + ":" + uri)
-	cnonce := fmt.Sprintf("%08x", rand.Uint32()) //nolint:gosec
+	cnonce := fmt.Sprintf("%08x", rand.Uint32())
 	nc := "00000001"
 
 	qop := params["qop"]
