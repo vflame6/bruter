@@ -275,19 +275,33 @@ func TestRloginTrustTellsAShellFromAPasswordPrompt(t *testing.T) {
 
 // TestRServiceRepliesAreReadWithinBounds: what follows a status byte is the
 // server's to choose, in length and in pace.
+// countingConn counts the bytes read from a connection.
+type countingConn struct {
+	net.Conn
+	read atomic.Int64
+}
+
+func (c *countingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.read.Add(int64(n))
+	return n, err
+}
+
 func TestRServiceRepliesAreReadWithinBounds(t *testing.T) {
 	t.Run("an error line that never ends", func(t *testing.T) {
-		// More than a connection's buffers hold: the server can only get rid
-		// of all of it if the client reads all of it.
 		const endless = 32 << 20
-		taken := make(chan int, 1)
+		written := make(chan struct{})
 		target := startServer(t, func(conn net.Conn) {
+			defer close(written)
 			_, _ = conn.Write([]byte("\x01"))
-			n, _ := conn.Write(bytes.Repeat([]byte("A"), endless))
-			taken <- n
+			_, _ = conn.Write(bytes.Repeat([]byte("A"), endless))
 		})
 
-		conn := dialed(t, target)
+		// What the handler takes off the connection is counted on its own
+		// side. How much the server got rid of says nothing of that: on
+		// Windows a write of this size is taken whole from a server whose
+		// client has read a few kilobytes and gone.
+		conn := &countingConn{Conn: dialed(t, target)}
 		_, err := rshTrusted(conn, "alice")
 		// As the handler does: with the answer in hand it hangs up.
 		_ = conn.Close()
@@ -295,11 +309,11 @@ func TestRServiceRepliesAreReadWithinBounds(t *testing.T) {
 		if err != nil && len(err.Error()) > 1024 {
 			t.Errorf("the error carries %d bytes of the server's reply", len(err.Error()))
 		}
+		if got := conn.read.Load(); got > 64<<10 {
+			t.Errorf("the handler read %d bytes of a line that had no end, want a buffer's worth at most", got)
+		}
 		select {
-		case n := <-taken:
-			if n == endless {
-				t.Errorf("the handler read all %d bytes of a line that had no end", n)
-			}
+		case <-written:
 		case <-time.After(3 * time.Second):
 			t.Error("the server is still writing: the connection was not closed")
 		}
