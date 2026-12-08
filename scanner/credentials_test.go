@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -230,7 +231,7 @@ func TestCollapseCredentialsForAnEnumerationModule(t *testing.T) {
 		PasswordList: []string{"p1", "p2"},
 		ComboList:    []modules.Credential{pair("carol", "p3"), pair("bob", "p4")},
 	}
-	collapseCredentials(opts, &modules.Module{EnumOnly: true})
+	collapseCredentials(opts, &modules.Module{UsernameOnly: true})
 
 	if want := []string{"alice", "bob", "carol"}; !reflect.DeepEqual(opts.UsernameList, want) {
 		t.Errorf("usernames = %q, want %q", opts.UsernameList, want)
@@ -299,7 +300,7 @@ func TestCollapseCredentialsKeepsUpWithLargeComboFiles(t *testing.T) {
 		combos[i] = pair("user"+strconv.Itoa(i), "pass"+strconv.Itoa(i))
 	}
 
-	for _, module := range []modules.Module{{EnumOnly: true}, {PasswordOnly: true}} {
+	for _, module := range []modules.Module{{UsernameOnly: true}, {PasswordOnly: true}} {
 		opts := &Options{UsernameList: []string{"root"}, PasswordList: []string{"toor"}, ComboList: combos}
 
 		done := make(chan struct{})
@@ -310,7 +311,7 @@ func TestCollapseCredentialsKeepsUpWithLargeComboFiles(t *testing.T) {
 		select {
 		case <-done:
 		case <-time.After(5 * time.Second):
-			t.Fatalf("collapsing %d combo pairs (enum: %v) was still running after 5s", pairs, module.EnumOnly)
+			t.Fatalf("collapsing %d combo pairs (enum: %v) was still running after 5s", pairs, module.UsernameOnly)
 		}
 
 		kept := opts.UsernameList
@@ -319,6 +320,54 @@ func TestCollapseCredentialsKeepsUpWithLargeComboFiles(t *testing.T) {
 		}
 		if len(kept) != pairs+1 {
 			t.Errorf("kept %d values, want %d", len(kept), pairs+1)
+		}
+	}
+}
+
+// TestRunLeavesItsFilesComplete: when Run returns the caller is done with the
+// scanner, so the hits file has to be closed and the checkpoint written out
+// without anyone calling Stop.
+func TestRunLeavesItsFilesComplete(t *testing.T) {
+	registerTestModule(t, "runtest-files", modules.Module{
+		DefaultPort: 9, Handler: mockHandler("admin", "secret"),
+	})
+
+	dir := t.TempDir()
+	hits, checkpoint := filepath.Join(dir, "hits.txt"), filepath.Join(dir, "run.state")
+	s, err := NewScanner(&Options{
+		ConcurrentServices: 1, Parallel: 1, Threads: 1, Timeout: time.Second, NoStats: true,
+		Usernames: "admin", Passwords: writeList(t, "passwords.txt", "wrong\nsecret\n"),
+		OutputFileName: hits, ResumeFile: checkpoint,
+	})
+	if err != nil {
+		t.Fatalf("NewScanner: %v", err)
+	}
+	output := s.Opts.OutputFile
+
+	if err := s.Run(context.Background(), "runtest-files", "127.0.0.1:9"); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	written, err := os.ReadFile(hits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "[runtest-files] 127.0.0.1:9 [admin] [secret]\n"; string(written) != want {
+		t.Errorf("hits file = %q, want %q", written, want)
+	}
+	if _, err := output.WriteString("x"); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("the hits file is still open after Run (write error: %v)", err)
+	}
+
+	// Both pairs were answered, so a second run has nothing left to try.
+	resumed, err := OpenStateStore(checkpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resumed.Close() }()
+	for _, password := range []string{"wrong", "secret"} {
+		if !resumed.Done("127.0.0.1:9", "runtest-files", "admin", password) {
+			t.Errorf("the checkpoint on disk does not hold admin:%s", password)
 		}
 	}
 }

@@ -12,6 +12,15 @@ import (
 // SOCKS5Handler is an implementation of ModuleHandler for SOCKS5 username/password
 // sub-negotiation (RFC 1928 + RFC 1929).
 func SOCKS5Handler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
+	// RFC 1929 gives each field one length byte. A longer value cannot be a
+	// valid credential, and sending it with the length wrapped round would
+	// test a different one.
+	user := []byte(credential.Username)
+	pass := []byte(credential.Password)
+	if len(user) > 255 || len(pass) > 255 {
+		return false, nil
+	}
+
 	addr := target.Addr()
 
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
@@ -41,12 +50,9 @@ func SOCKS5Handler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout 
 	}
 
 	// Step 2 — Username/password sub-negotiation (RFC 1929).
-	user := []byte(credential.Username)
-	pass := []byte(credential.Password)
-
 	payload := make([]byte, 0, 3+len(user)+len(pass))
-	payload = append(payload, 0x01)            // VER
-	payload = append(payload, byte(len(user))) // RFC 1929 carries each length in one byte
+	payload = append(payload, 0x01) // VER
+	payload = append(payload, byte(len(user)))
 	payload = append(payload, user...)
 	payload = append(payload, byte(len(pass)))
 	payload = append(payload, pass...)

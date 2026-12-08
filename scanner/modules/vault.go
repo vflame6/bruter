@@ -7,11 +7,17 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/vflame6/bruter/utils"
 )
+
+// vaultBodyLimit bounds how much of a response is read. Vault's answers to
+// these requests are a few hundred bytes; the limit only matters when the
+// server is something else.
+const vaultBodyLimit = 64 * 1024
 
 // VaultHandler is an implementation of ModuleHandler for HashiCorp Vault service
 func VaultHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
@@ -23,7 +29,7 @@ func VaultHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout t
 	}
 	reqData := bytes.NewBuffer(reqJson)
 
-	req, err := newTargetRequest(ctx, target, http.MethodPost, "/v1/auth/userpass/login/"+credential.Username, reqData)
+	req, err := newTargetRequest(ctx, target, http.MethodPost, "/v1/auth/userpass/login/"+url.PathEscape(credential.Username), reqData)
 	if err != nil {
 		return false, err
 	}
@@ -36,7 +42,7 @@ func VaultHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout t
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, vaultBodyLimit))
 	if err != nil {
 		return false, err
 	}
@@ -70,7 +76,7 @@ func VaultNoAuthHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, tim
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, vaultBodyLimit))
 	if err != nil {
 		return false, err
 	}

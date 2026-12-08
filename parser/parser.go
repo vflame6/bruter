@@ -87,9 +87,9 @@ var serviceMap = map[string]string{
 	"sip":           "sip",
 	"sip-tls":       "sip",
 	"smtp-enum":     "smtp-enum",
-	"svn":           "svn",
-	"svnserve":      "svn",
-	"http-proxy":    "http-proxy",
+	// svn/svnserve (port 3690) is deliberately absent: the svn module speaks
+	// Subversion over HTTP, not the svnserve protocol.
+	"http-proxy": "http-proxy",
 	// https/https-alt excluded — see http comment above.
 	"submission": "smtp",
 	"smtps":      "smtp",

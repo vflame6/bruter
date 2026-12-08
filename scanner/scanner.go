@@ -56,7 +56,7 @@ type Options struct {
 	Verbose             bool   // --verbose: log every attempt with timestamp
 	JSON                bool   // --json: output results as JSONL
 	Iface               string // --iface: bind outgoing connections to this interface
-	GlobalStop          bool   // --global-stop: stop entire run on first success across all hosts
+	GlobalStop          bool   // --stop-on-success-global (-F): stop entire run on first success across all hosts
 	NoStats             bool   // --no-stats: disable progress bar
 	UserAsPass          bool   // --user-as-pass: try username as password
 	Blank               bool   // --blank: try empty password
@@ -330,15 +330,16 @@ func (o *Options) credentialPairs() int64 {
 // collapseCredentials reduces the credential set for a module that reads only
 // one half of a credential.
 //
-// An enumeration module ignores the password, and a module for a protocol with
-// no user names ignores the username. Left alone, a list of N values for the
-// ignored half would repeat every attempt N times and report N identical
-// findings. One attempt per value of the half that matters is both correct and
-// all the protocol can tell us, so the ignored half becomes a single empty
-// string and combo pairs are folded into the list that is kept.
+// A module that is given only an account ignores the password, and a module
+// for a protocol with no user names ignores the username. Left alone, a list
+// of N values for the ignored half would repeat every attempt N times and
+// report N identical findings. One attempt per value of the half that matters
+// is both correct and all the protocol can tell us, so the ignored half
+// becomes a single empty string and combo pairs are folded into the list that
+// is kept.
 func collapseCredentials(opts *Options, module *modules.Module) {
 	switch {
-	case module.EnumOnly:
+	case module.UsernameOnly:
 		// Clipped so that appending copies the list once instead of writing
 		// into an array other copies of these options still share.
 		users := slices.Clip(opts.UsernameList)
@@ -712,11 +713,12 @@ func (s *Scanner) annotateTarget(target *modules.Target) {
 // probe checks if a target is reachable and whether default credentials work.
 // Returns (reachable, defaultCredsWork).
 func (s *Scanner) probe(ctx context.Context, module *modules.Module, target *modules.Target) (bool, bool) {
-	// Enumeration modules answer "this account exists", so a default-credential
-	// probe against them would be reported as a recovered password that was
-	// never checked. Modules that opt out do so because the attempt would
-	// spend a real account's lockout budget. Both only need reachability, and
-	// a principal that does not exist cannot be locked out.
+	// Modules that are given no password answer "this account exists" or
+	// "this account is trusted", so a default-credential probe against them
+	// would be reported as a recovered password that was never checked.
+	// Modules that opt out do so because the attempt would spend a real
+	// account's lockout budget. Both only need reachability, and a principal
+	// that does not exist cannot be locked out.
 	report := module.ProbesDefaultCreds()
 
 	cred := &modules.Credential{

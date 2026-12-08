@@ -2,12 +2,14 @@ package modules
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/hmac"
 	"crypto/md5"
 	"crypto/rand"
 	"crypto/rc4"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -108,8 +110,11 @@ type fakeNLA struct {
 	user, domain, password string
 	selectedProtocol       uint32 // answer to the X.224 negotiation; 2 is NLA
 	credSSPVersion         int
-	hangUpOnBadLogon       bool   // drop the connection on a bad logon instead of sending an error code
-	refusalCode            uint32 // NTSTATUS sent for a bad logon; zero means STATUS_LOGON_FAILURE
+	withoutFlags           uint32    // NTLM options the client offers that this server turns down
+	hangUpOnBadLogon       bool      // drop the connection on a bad logon instead of sending an error code
+	refusalCode            uint32    // NTSTATUS sent for a bad logon; zero means STATUS_LOGON_FAILURE
+	acceptAnyone           bool      // answer a bad logon as if it were a good one, as a honeypot does
+	proof                  proofKind // what a good logon is answered with
 
 	certificate tls.Certificate
 	publicKey   []byte // the subjectPublicKey bits clients have to bind to
@@ -119,6 +124,18 @@ type fakeNLA struct {
 	logons   []string // "DOMAIN\user" of every AUTHENTICATE received
 }
 
+// What a fakeNLA answers a good logon with.
+type proofKind int
+
+const (
+	honestProof       proofKind = iota // its sealed proof of holding the TLS key
+	unsealedProof                      // bytes of the right length that no key produced
+	echoedProof                        // the client's own sealed proof, sent back
+	proofOfAnotherKey                  // properly sealed, but for a different public key
+	missignedProof                     // the honest proof with one bit of its signature flipped
+	truncatedProof                     // too few bytes to hold a signature
+)
+
 func newFakeNLA(t *testing.T) *fakeNLA {
 	t.Helper()
 
@@ -126,25 +143,10 @@ func newFakeNLA(t *testing.T) *fakeNLA {
 	if err != nil {
 		t.Fatal(err)
 	}
-	template := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "fake-rdp"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-	}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	// The subjectPublicKey bits of an elliptic-curve key are the uncompressed
+	// point.
+	point, err := key.PublicKey.ECDH()
 	if err != nil {
-		t.Fatal(err)
-	}
-	parsed, err := x509.ParseCertificate(der)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var spki struct {
-		Algorithm pkix.AlgorithmIdentifier
-		PublicKey asn1.BitString
-	}
-	if _, err := asn1.Unmarshal(parsed.RawSubjectPublicKeyInfo, &spki); err != nil {
 		t.Fatal(err)
 	}
 
@@ -153,9 +155,37 @@ func newFakeNLA(t *testing.T) *fakeNLA {
 		user: "alice", domain: "", password: "Autumn2026!",
 		selectedProtocol: 2,
 		credSSPVersion:   6,
-		certificate:      tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key},
-		publicKey:        spki.PublicKey.Bytes,
+		certificate:      selfSignedBy(t, key),
+		publicKey:        point.Bytes(),
 	}
+}
+
+// useRSAKey gives the server the kind of certificate Windows generates for
+// Remote Desktop. The subjectPublicKey bits of an RSA key are its DER-encoded
+// RSAPublicKey.
+func (f *fakeNLA) useRSAKey() {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.certificate = selfSignedBy(f.t, key)
+	f.publicKey = x509.MarshalPKCS1PublicKey(&key.PublicKey)
+}
+
+func selfSignedBy(t *testing.T, key crypto.Signer) tls.Certificate {
+	t.Helper()
+
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "fake-rdp"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }
 
 func (f *fakeNLA) problem(format string, args ...any) {
@@ -280,25 +310,92 @@ func (f *fakeNLA) serve(raw net.Conn) {
 
 	exportedKey, flags, ok := f.checkLogon(negotiate, challenge, second.NegoTokens[0].Token, serverChallenge)
 	if !ok {
-		if f.hangUpOnBadLogon {
-			return
+		switch {
+		case f.acceptAnyone:
+			// Without the account's password there are no session keys to seal
+			// a proof with; all such a server can do is fill the field.
+			writeWireTSRequest(conn, wireTSRequest{Version: f.credSSPVersion, PubKeyAuth: randomBytes(48)})
+		case f.hangUpOnBadLogon:
+		default:
+			code := f.refusalCode
+			if code == 0 {
+				code = 0xC000006D // STATUS_LOGON_FAILURE
+			}
+			// An NTSTATUS has its top bit set, so as an ASN.1 INTEGER of four
+			// bytes it is a negative number.
+			writeWireTSRequest(conn, wireTSRequest{Version: f.credSSPVersion, ErrorCode: int(int32(code))})
 		}
-		code := f.refusalCode
-		if code == 0 {
-			code = 0xC000006D // STATUS_LOGON_FAILURE
-		}
-		// An NTSTATUS has its top bit set, so as an ASN.1 INTEGER of four
-		// bytes it is a negative number.
-		writeWireTSRequest(conn, wireTSRequest{Version: f.credSSPVersion, ErrorCode: int(int32(code))})
 		return
 	}
 
-	if !f.checkBinding(second, exportedKey, flags, min(first.Version, f.credSSPVersion)) {
+	version := min(first.Version, f.credSSPVersion)
+	if !f.checkBinding(second, exportedKey, flags, version) {
 		return
 	}
-	// A real server answers with its own sealed binding; the client under test
-	// only has to see that one arrived.
-	writeWireTSRequest(conn, wireTSRequest{Version: f.credSSPVersion, PubKeyAuth: bytes.Repeat([]byte{0x5a}, 48)})
+
+	// The server answers with its own sealed proof that it holds the TLS key.
+	proof := f.serverProof(f.publicKey, second.ClientNonce, exportedKey, flags, version)
+	switch f.proof {
+	case unsealedProof:
+		proof = randomBytes(len(proof))
+	case echoedProof:
+		proof = second.PubKeyAuth
+	case proofOfAnotherKey:
+		other := bytes.Clone(f.publicKey)
+		other[len(other)-1] ^= 1
+		proof = f.serverProof(other, second.ClientNonce, exportedKey, flags, version)
+	case missignedProof:
+		proof[4] ^= 1
+	case truncatedProof:
+		proof = proof[:8]
+	}
+	writeWireTSRequest(conn, wireTSRequest{Version: f.credSSPVersion, PubKeyAuth: proof})
+}
+
+func randomBytes(n int) []byte {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return b
+}
+
+// serverProof builds the pubKeyAuth a server answers a good logon with
+// (MS-CSSP 3.1.5): from version 5 a hash over the client's nonce and the public
+// key, before that the public key with its first byte incremented. It is sealed
+// under the server-to-client keys as the first message in that direction.
+func (f *fakeNLA) serverProof(publicKey, nonce, exportedKey []byte, flags uint32, version int) []byte {
+	plaintext := bytes.Clone(publicKey)
+	if version >= 5 {
+		digest := sha256.New()
+		digest.Write([]byte("CredSSP Server-To-Client Binding Hash\x00"))
+		digest.Write(nonce)
+		digest.Write(publicKey)
+		plaintext = digest.Sum(nil)
+	} else {
+		plaintext[0]++
+	}
+
+	signKey := md5.Sum(append(append([]byte(nil), exportedKey...), "session key to server-to-client signing key magic constant\x00"...))
+	sealInput := exportedKey
+	switch {
+	case flags&0x20000000 != 0:
+	case flags&0x80000000 != 0:
+		sealInput = exportedKey[:7]
+	default:
+		sealInput = exportedKey[:5]
+	}
+	sealKey := md5.Sum(append(append([]byte(nil), sealInput...), "session key to server-to-client sealing key magic constant\x00"...))
+
+	cipher, _ := rc4.NewCipher(sealKey[:])
+	ciphertext := make([]byte, len(plaintext))
+	cipher.XORKeyStream(ciphertext, plaintext)
+
+	checksum := hmacMD5Sum(signKey[:], []byte{0, 0, 0, 0}, plaintext)[:8]
+	if flags&0x40000000 != 0 {
+		cipher.XORKeyStream(checksum, checksum)
+	}
+	sealed := append([]byte{1, 0, 0, 0}, checksum...)
+	sealed = append(sealed, 0, 0, 0, 0)
+	return append(sealed, ciphertext...)
 }
 
 func utf16le(s string) []byte {
@@ -324,8 +421,9 @@ func avPair(id uint16, value []byte) []byte {
 }
 
 // challengeMessage builds a CHALLENGE_MESSAGE (MS-NLMP 2.2.1.2) the way a
-// current Windows server does: every flag the client asked for, and target
-// information that includes a timestamp.
+// current Windows server does: every flag the client asked for, unless the
+// test has this server turn some down, and target information that includes a
+// timestamp.
 func (f *fakeNLA) challengeMessage(clientFlags uint32, serverChallenge []byte) []byte {
 	targetName := utf16le("FAKERDP")
 
@@ -342,7 +440,7 @@ func (f *fakeNLA) challengeMessage(clientFlags uint32, serverChallenge []byte) [
 	binary.LittleEndian.PutUint16(msg[12:], uint16(len(targetName)))
 	binary.LittleEndian.PutUint16(msg[14:], uint16(len(targetName)))
 	binary.LittleEndian.PutUint32(msg[16:], headerLen)
-	binary.LittleEndian.PutUint32(msg[20:], clientFlags|0x00800000|0x00020000) // + TARGET_INFO, TARGET_TYPE_SERVER
+	binary.LittleEndian.PutUint32(msg[20:], clientFlags&^f.withoutFlags|0x00800000|0x00020000) // + TARGET_INFO, TARGET_TYPE_SERVER
 	copy(msg[24:], serverChallenge)
 	binary.LittleEndian.PutUint16(msg[40:], uint16(len(info)))
 	binary.LittleEndian.PutUint16(msg[42:], uint16(len(info)))
@@ -550,6 +648,38 @@ func TestRDPHandlerLogsOnThroughCredSSP(t *testing.T) {
 			username:  "alice", password: "Autumn2026!",
 			want: true, wantLogon: `\alice`,
 		},
+		{
+			name:      "valid credentials on a server with an RSA certificate",
+			configure: func(f *fakeNLA) { f.useRSAKey() },
+			username:  "alice", password: "Autumn2026!",
+			want: true, wantLogon: `\alice`,
+		},
+		{
+			name:      "valid credentials on a version 2 server with an RSA certificate",
+			configure: func(f *fakeNLA) { f.useRSAKey(); f.credSSPVersion = 2 },
+			username:  "alice", password: "Autumn2026!",
+			want: true, wantLogon: `\alice`,
+		},
+		// The server chooses which of the offered NTLM options the session
+		// runs with, and the sealing keys of both sides follow from them.
+		{
+			name:      "valid credentials without key exchange",
+			configure: func(f *fakeNLA) { f.withoutFlags = 0x40000000 },
+			username:  "alice", password: "Autumn2026!",
+			want: true, wantLogon: `\alice`,
+		},
+		{
+			name:      "valid credentials with 56-bit sealing",
+			configure: func(f *fakeNLA) { f.withoutFlags = 0x20000000 },
+			username:  "alice", password: "Autumn2026!",
+			want: true, wantLogon: `\alice`,
+		},
+		{
+			name:      "valid credentials with 40-bit sealing and no key exchange",
+			configure: func(f *fakeNLA) { f.withoutFlags = 0x20000000 | 0x80000000 | 0x40000000 },
+			username:  "alice", password: "Autumn2026!",
+			want: true, wantLogon: `\alice`,
+		},
 	}
 
 	for _, tc := range cases {
@@ -680,6 +810,49 @@ func TestRefusedByClosingRecognisesHowServersHangUp(t *testing.T) {
 	for _, tc := range cases {
 		if got := refusedByClosing(tc.err); got != tc.want {
 			t.Errorf("%s: refusedByClosing(%v) = %v, want %v", tc.name, tc.err, got, tc.want)
+		}
+	}
+}
+
+// TestRDPHandlerChecksTheServersProof: a server accepts a logon by sending back
+// a proof sealed with session keys that only come out of the account's
+// password. Anything else in that field is not an acceptance, whoever sent it,
+// and reporting it as one would invent a credential.
+func TestRDPHandlerChecksTheServersProof(t *testing.T) {
+	cases := []struct {
+		name      string
+		configure func(f *fakeNLA)
+		password  string
+	}{
+		{"bytes that no key sealed", func(f *fakeNLA) { f.proof = unsealedProof }, "Autumn2026!"},
+		{"the client's own proof, sent back", func(f *fakeNLA) { f.proof = echoedProof }, "Autumn2026!"},
+		{"a proof for a different public key", func(f *fakeNLA) { f.proof = proofOfAnotherKey }, "Autumn2026!"},
+		{"a proof whose signature does not match", func(f *fakeNLA) { f.proof = missignedProof }, "Autumn2026!"},
+		{"a proof too short to be signed", func(f *fakeNLA) { f.proof = truncatedProof }, "Autumn2026!"},
+		{"a server that says yes to a wrong password", func(f *fakeNLA) { f.acceptAnyone = true }, "Winter2026!"},
+	}
+
+	for _, tc := range cases {
+		for _, version := range []int{6, 2} {
+			t.Run(fmt.Sprintf("%s, CredSSP version %d", tc.name, version), func(t *testing.T) {
+				server := newFakeNLA(t)
+				server.credSSPVersion = version
+				tc.configure(server)
+
+				ok, err := attempt(t, RDPHandler, server.target(), "alice", tc.password)
+				if ok || err == nil {
+					t.Fatalf("handler returned (%v, %v), want an error", ok, err)
+				}
+				if !strings.Contains(err.Error(), "proof") {
+					t.Errorf("error = %v, want it to say the server's proof is what failed", err)
+				}
+
+				server.mu.Lock()
+				defer server.mu.Unlock()
+				for _, problem := range server.problems {
+					t.Errorf("server: %s", problem)
+				}
+			})
 		}
 	}
 }

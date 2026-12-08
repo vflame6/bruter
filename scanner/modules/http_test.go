@@ -592,3 +592,30 @@ func redirectRootTo(next http.Handler, where string) http.Handler {
 		next.ServeHTTP(w, r)
 	})
 }
+
+// TestVaultHandlerKeepsTheUsernameInOnePathSegment: the username is part of
+// the URL path, where /, ? and # would otherwise turn it into a different
+// request.
+func TestVaultHandlerKeepsTheUsernameInOnePathSegment(t *testing.T) {
+	cases := map[string]string{
+		"alice":      "/v1/auth/userpass/login/alice",
+		"ops/alice":  "/v1/auth/userpass/login/ops%2Falice",
+		"alice?x=1":  "/v1/auth/userpass/login/alice%3Fx=1",
+		"alice#frag": "/v1/auth/userpass/login/alice%23frag",
+		"100%":       "/v1/auth/userpass/login/100%25",
+	}
+
+	for username, wantURI := range cases {
+		t.Run(username, func(t *testing.T) {
+			stub := newHTTPStub(t, false, 400, `{"errors":["invalid username or password"]}`)
+			target := stub.target(t, "127.0.0.1", false)
+
+			if ok, err := attempt(t, VaultHandler, target, username, "s3cret"); ok || err != nil {
+				t.Errorf("handler returned (%v, %v), want (false, nil)", ok, err)
+			}
+			if got := stub.request().URI; got != wantURI {
+				t.Errorf("request URI = %q, want %q", got, wantURI)
+			}
+		})
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
+	"github.com/vflame6/bruter/logger"
 	"github.com/vflame6/bruter/utils"
 )
 
@@ -60,6 +61,12 @@ func AMQPHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout ti
 			// failed authentication: the broker said so, or hung up on the
 			// logon, which is how brokers refused before they said so
 			return false, nil
+		case errors.As(err, &refusal) && refusal.Server && refusal.Code == amqp.NotAllowed:
+			// The broker turns to the virtual host only after the logon has
+			// passed. Being refused there means the account has no permission
+			// on "/", or has reached a connection limit: the password is right.
+			logger.Successf("%s: %s password is correct, but the broker would not open the default virtual host (%s)", target.Addr(), credential.Username, refusal.Reason)
+			return true, nil
 		default:
 			// failed connection
 			return false, err

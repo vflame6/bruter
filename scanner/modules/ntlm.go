@@ -8,6 +8,7 @@ import (
 	"crypto/rc4"
 	"encoding/binary"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -16,7 +17,7 @@ import (
 )
 
 // NTLMv2 as far as CredSSP needs it: the three-message logon of MS-NLMP 3.1.5
-// and message sealing in the client-to-server direction (MS-NLMP 3.4).
+// and message sealing in both directions (MS-NLMP 3.4).
 
 // NEGOTIATE flags (MS-NLMP 2.2.2.5).
 const (
@@ -240,21 +241,23 @@ func ntlmLogon(negotiate, challenge []byte, domain, user, password string) ([]by
 	return msg, session, nil
 }
 
-// ntlmSession seals messages from client to server under the keys an NTLMv2
-// logon negotiated (MS-NLMP 3.4.4.2: signing with extended session security).
+// ntlmSession seals what the client sends and opens what the server sends,
+// under the keys an NTLMv2 logon negotiated (MS-NLMP 3.4.4.2: signing with
+// extended session security). Each direction has keys and a message counter of
+// its own.
 type ntlmSession struct {
-	signKey     []byte
-	cipher      *rc4.Cipher
 	keyExchange bool
-	sequence    uint32
+	toServer    ntlmDirection
+	toClient    ntlmDirection
+}
+
+type ntlmDirection struct {
+	signKey  []byte
+	cipher   *rc4.Cipher
+	sequence uint32
 }
 
 func newNTLMSession(exportedSessionKey []byte, flags uint32) (*ntlmSession, error) {
-	const (
-		signMagic = "session key to client-to-server signing key magic constant\x00"
-		sealMagic = "session key to client-to-server sealing key magic constant\x00"
-	)
-
 	// SEALKEY (MS-NLMP 3.4.5.3) uses the whole session key only when 128-bit
 	// encryption was negotiated.
 	sealInput := exportedSessionKey
@@ -266,39 +269,73 @@ func newNTLMSession(exportedSessionKey []byte, flags uint32) (*ntlmSession, erro
 		sealInput = exportedSessionKey[:5]
 	}
 
-	signKey := md5.Sum(append(append([]byte(nil), exportedSessionKey...), signMagic...))
-	sealKey := md5.Sum(append(append([]byte(nil), sealInput...), sealMagic...))
+	// SIGNKEY and SEALKEY are MD5 over the key material and a sentence naming
+	// the direction.
+	direction := func(name string) (ntlmDirection, error) {
+		signKey := md5.Sum(slices.Concat(exportedSessionKey, []byte("session key to "+name+" signing key magic constant\x00")))
+		sealKey := md5.Sum(slices.Concat(sealInput, []byte("session key to "+name+" sealing key magic constant\x00")))
 
-	cipher, err := rc4.NewCipher(sealKey[:])
+		cipher, err := rc4.NewCipher(sealKey[:])
+		return ntlmDirection{signKey: signKey[:], cipher: cipher}, err
+	}
+
+	toServer, err := direction("client-to-server")
+	if err != nil {
+		return nil, err
+	}
+	toClient, err := direction("server-to-client")
 	if err != nil {
 		return nil, err
 	}
 	return &ntlmSession{
-		signKey:     signKey[:],
-		cipher:      cipher,
 		keyExchange: flags&ntlmNegotiateKeyExch != 0,
+		toServer:    toServer,
+		toClient:    toClient,
 	}, nil
 }
 
-// seal encrypts and signs one message (MS-NLMP 3.4.3). It returns the 16-byte
-// signature followed by the ciphertext, which is the order CredSSP puts them
-// on the wire in.
+// seal encrypts and signs one message for the server (MS-NLMP 3.4.3). It
+// returns the 16-byte signature followed by the ciphertext, which is the order
+// CredSSP puts them on the wire in.
 func (s *ntlmSession) seal(message []byte) []byte {
-	sequence := binary.LittleEndian.AppendUint32(nil, s.sequence)
-	s.sequence++
+	ciphertext := make([]byte, len(message))
+	s.toServer.cipher.XORKeyStream(ciphertext, message)
+	return append(s.toServer.sign(message, s.keyExchange), ciphertext...)
+}
 
-	out := make([]byte, 16+len(message))
-	s.cipher.XORKeyStream(out[16:], message)
-
-	checksum := hmacMD5(s.signKey, sequence, message)[:8]
-	if s.keyExchange {
-		s.cipher.XORKeyStream(checksum, checksum)
+// open decrypts one message sealed by the server and checks its signature. The
+// check fails for anything not sealed with this session's keys, which only a
+// party that knows the account's password can derive.
+func (s *ntlmSession) open(sealed []byte) ([]byte, error) {
+	if len(sealed) < 16 {
+		return nil, errors.New("ntlm: the sealed message is too short to carry a signature")
 	}
 
-	out[0] = 1 // signature version
-	copy(out[4:12], checksum)
-	copy(out[12:16], sequence)
-	return out
+	message := make([]byte, len(sealed)-16)
+	s.toClient.cipher.XORKeyStream(message, sealed[16:])
+	if !hmac.Equal(sealed[:16], s.toClient.sign(message, s.keyExchange)) {
+		return nil, errors.New("ntlm: the sealed message was not signed with this session's keys")
+	}
+	return message, nil
+}
+
+// sign returns the signature of the next message in one direction: a version,
+// eight bytes of HMAC-MD5 over the sequence number and the message, and the
+// sequence number. With key exchange the checksum is itself encrypted, with
+// the keystream that follows the message's, so the message has to go through
+// the cipher first.
+func (d *ntlmDirection) sign(message []byte, keyExchange bool) []byte {
+	sequence := binary.LittleEndian.AppendUint32(nil, d.sequence)
+	d.sequence++
+
+	checksum := hmacMD5(d.signKey, sequence, message)[:8]
+	if keyExchange {
+		d.cipher.XORKeyStream(checksum, checksum)
+	}
+
+	signature := []byte{1, 0, 0, 0} // signature version
+	signature = append(signature, checksum...)
+	return append(signature, sequence...)
 }
 
 func hmacMD5(key []byte, parts ...[]byte) []byte {

@@ -4,9 +4,13 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/vflame6/bruter/logger"
@@ -32,6 +36,8 @@ func (t *CustomTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 type ProxyAwareDialer struct {
 	dialer     proxy.Dialer
 	timeout    time.Duration
+	proxied    bool   // connections go through a SOCKS proxy
+	localAddr  net.IP // the interface address to connect from; nil for the system's choice
 	HTTPClient *http.Client
 	UserAgent  string
 }
@@ -75,6 +81,8 @@ func NewProxyAwareDialer(proxyHost, proxyAuth string, timeout time.Duration, use
 	d := &ProxyAwareDialer{
 		dialer:    dialer,
 		timeout:   timeout,
+		proxied:   proxyHost != "",
+		localAddr: localAddr,
 		UserAgent: userAgent,
 	}
 
@@ -105,6 +113,72 @@ func (p *ProxyAwareDialer) DialContext(ctx context.Context, network, addr string
 		return cd.DialContext(ctx, network, addr)
 	}
 	return p.dialer.Dial(network, addr)
+}
+
+// ErrReservedPortRefused is returned by DialReservedContext when the system
+// does not let this process bind a source port below 1024.
+var ErrReservedPortRefused = errors.New("binding a source port below 1024 was refused: run bruter as root")
+
+// The source ports the BSD r-services accept, as rresvport(3) hands them out.
+const (
+	firstReservedPort = 512
+	reservedPorts     = 512
+)
+
+// nextReservedPort rotates the port DialReservedContext tries first, so that
+// the port released last is the last to be used again.
+var nextReservedPort atomic.Uint32
+
+// DialReservedContext connects from a source port between 512 and 1023. The
+// BSD r-services turn away clients on any other port: on the systems they
+// were written for only root could bind one, which was their reason to
+// believe what a client says about its user. Binding one still takes root on
+// most systems.
+func (p *ProxyAwareDialer) DialReservedContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if p.proxied {
+		return nil, errors.New("the service judges a client by its source port, which a proxy replaces with its own: it cannot be tested through --proxy")
+	}
+
+	first := nextReservedPort.Add(1)
+	for i := range uint32(reservedPorts) {
+		port := firstReservedPort + int((first+i)%reservedPorts)
+
+		dialer := net.Dialer{Timeout: p.timeout, LocalAddr: &net.TCPAddr{IP: p.localAddr, Port: port}}
+		conn, err := dialer.DialContext(ctx, network, addr)
+		switch {
+		case err == nil:
+			// There are only 512 of these ports, and a connection closed the
+			// ordinary way keeps its port busy for a minute or so afterwards.
+			// Closing with a reset gives it back at once.
+			if tcp, ok := conn.(*net.TCPConn); ok {
+				_ = tcp.SetLinger(0)
+			}
+			return conn, nil
+		case sourcePortTaken(err):
+			continue
+		case bindRefused(err):
+			return nil, fmt.Errorf("%w (%w)", ErrReservedPortRefused, err)
+		default:
+			return nil, err
+		}
+	}
+	return nil, errors.New("every source port from 512 to 1023 is in use")
+}
+
+// sourcePortTaken reports whether a dial failed because its source port is in
+// use: either bound by another socket, or still tied to an earlier connection
+// to the same destination.
+func sourcePortTaken(err error) bool {
+	// Windows sockets number the first of these differently.
+	const wsaAddressInUse = syscall.Errno(10048)
+	return errors.Is(err, syscall.EADDRINUSE) || errors.Is(err, wsaAddressInUse) || errors.Is(err, syscall.EADDRNOTAVAIL)
+}
+
+// bindRefused reports whether a dial failed because binding its source port
+// needs privileges this process does not have.
+func bindRefused(err error) bool {
+	var call *os.SyscallError
+	return errors.As(err, &call) && call.Syscall == "bind" && errors.Is(call.Err, os.ErrPermission)
 }
 
 // DialTimeout dials with a specific timeout (implements pq.Dialer interface)

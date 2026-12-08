@@ -66,6 +66,10 @@ data stores and C2 panels as readily as it does SSH.
 
 `bruter -L` lists every module with its default port.
 
+`rsh` and `rlogin` take no password: they test whether the target trusts this
+host for a user. Their servers only answer a client that connects from a source
+port below 1024, so both have to be run as root.
+
 ## Usage
 
 ```

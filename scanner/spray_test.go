@@ -3,6 +3,8 @@ package scanner
 import (
 	"context"
 	"errors"
+	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -694,5 +696,86 @@ func TestRunSprayKeepsATargetThatOnlyAnswersInPlaintext(t *testing.T) {
 	}
 	if len(tried) != 1 || tried[0] != "p1" {
 		t.Errorf("alice was tried with %v, want [p1]: the plaintext-only target was dropped", tried)
+	}
+}
+
+// wordlistAttempts drops the reachability probe, which logs on as a random
+// principal, from what a recorder saw.
+func wordlistAttempts(rec *recorder, usernames ...string) []recordedAttempt {
+	var out []recordedAttempt
+	for _, attempt := range rec.snapshot() {
+		if slices.Contains(usernames, attempt.Username) {
+			out = append(out, attempt)
+		}
+	}
+	return out
+}
+
+// TestRunSprayOfAProtocolWithoutUserNames: a community string or a VNC password
+// belongs to no account. Usernames given out of habit must not multiply the
+// attempts, and with no account to lock, the per-user limit has nothing to
+// count: every password is tried once on every host.
+func TestRunSprayOfAProtocolWithoutUserNames(t *testing.T) {
+	rec := &recorder{}
+	registerTestModule(t, "spraytest-secretonly", modules.Module{
+		DefaultPort: 9, Handler: rec.handler(), PasswordOnly: true,
+	})
+
+	s := newSprayScanner(&Options{
+		Parallel: 2, Threads: 2, Timeout: time.Second,
+		Delay: time.Millisecond, Spray: true, NoStats: true,
+		MaxAttemptsPerUser: 1,
+		UsernameList:       []string{"alice", "bob"},
+		PasswordList:       []string{"public", "private", "public"},
+	})
+	if err := s.RunSpray(context.Background(), "spraytest-secretonly", "127.0.0.1:9,127.0.0.2:9"); err != nil {
+		t.Fatalf("RunSpray: %v", err)
+	}
+
+	if named := wordlistAttempts(rec, "alice", "bob"); len(named) != 0 {
+		t.Errorf("usernames were sent to a module that has none: %+v", named)
+	}
+	for _, target := range []string{"127.0.0.1:9", "127.0.0.2:9"} {
+		if got, want := triedOn(rec, target, ""), []string{"public", "private"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: passwords tried = %v, want %v", target, got, want)
+		}
+	}
+}
+
+// TestRunSprayChargesOnlyTheAttemptsItMade: an account's budget is taken when
+// its attempt is queued. When -f ends a host early, every attempt that was
+// queued or already handed to a worker but never sent has to be given back, or
+// those accounts would be skipped on the hosts still to come.
+func TestRunSprayChargesOnlyTheAttemptsItMade(t *testing.T) {
+	rec := &recorder{}
+	registerTestModule(t, "spraytest-refund", modules.Module{
+		DefaultPort: 9, Handler: accepting(rec, pair("alice", "p1")),
+	})
+
+	budget := NewAccountBudget(1)
+	users := []string{"alice", "bob", "carol", "dave"}
+	s := newSprayScanner(&Options{
+		Parallel: 1, Threads: 1, Timeout: time.Second,
+		Delay: time.Millisecond, Spray: true, NoStats: true,
+		StopOnSuccess:      true,
+		MaxAttemptsPerUser: 1, AccountBudget: budget,
+		UsernameList: users,
+		PasswordList: []string{"p1"},
+	})
+	if err := s.RunSpray(context.Background(), "spraytest-refund", "127.0.0.1:9"); err != nil {
+		t.Fatalf("RunSpray: %v", err)
+	}
+
+	want := []recordedAttempt{{Target: "127.0.0.1:9", Username: "alice", Password: "p1"}}
+	if got := wordlistAttempts(rec, users...); !reflect.DeepEqual(got, want) {
+		t.Fatalf("attempts = %+v, want %+v: alice's logon ends the host", got, want)
+	}
+	if budget.remaining([]string{"alice"}) != 0 {
+		t.Error("alice was tried, but her attempt was not charged")
+	}
+	for _, user := range users[1:] {
+		if budget.remaining([]string{user}) != 1 {
+			t.Errorf("%s was never tried but has no budget left", user)
+		}
 	}
 }

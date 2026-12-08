@@ -70,7 +70,8 @@ func VMAuthdHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout
 	return false, nil
 }
 
-// readLine reads from conn until \n, returning the trimmed string.
+// readLine returns what a single read from conn delivers, trimmed. vmauthd
+// answers each command with one short line, which arrives in one piece.
 func readLine(conn net.Conn) (string, error) {
 	buf := make([]byte, 1024)
 	n, err := conn.Read(buf)

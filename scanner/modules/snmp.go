@@ -8,12 +8,13 @@ import (
 	"github.com/vflame6/bruter/utils"
 )
 
-// SNMPHandler is an implementation of ModuleHandler for SNMP v1/v2c community string brute-force.
+// SNMPHandler is an implementation of ModuleHandler for SNMP community string brute-force.
+// It speaks SNMP v2c.
 //
 // NOTE: SNMP uses UDP; proxy support is unavailable for this module.
 //
-// credential.Username — SNMP v3 username; empty or "public" triggers v2c mode.
-// credential.Password — community string (v1/v2c) or auth password (v3).
+// credential.Password is the community string. Community-based SNMP has no
+// user names, so credential.Username is ignored.
 func SNMPHandler(ctx context.Context, _ *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
 	g := &gosnmp.GoSNMP{
 		Target:    target.IP.String(),

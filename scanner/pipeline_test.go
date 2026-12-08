@@ -370,3 +370,123 @@ func TestFormOptionsReachTheModule(t *testing.T) {
 		}
 	}
 }
+
+// TestGlobalStopLeavesTheRemainingTargetsAlone: -F ends the whole run at the
+// first hit, so nothing may be sent to the hosts still queued behind the one
+// that produced it.
+func TestGlobalStopLeavesTheRemainingTargetsAlone(t *testing.T) {
+	rec := &recorder{}
+	module := &modules.Module{
+		DefaultPort:     22,
+		Handler:         accepting(rec, modules.Credential{Username: "root", Password: "root"}),
+		DefaultUsername: "root",
+		DefaultPassword: "root",
+	}
+
+	s := newTestScanner(&Options{
+		Command: "svc", GlobalStop: true,
+		UsernameList: []string{"a"}, PasswordList: []string{"b"},
+	})
+	for port := 22; port < 27; port++ {
+		s.Targets <- newTestTarget("127.0.0.1", port)
+	}
+	close(s.Targets)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go s.ParallelHandler(context.Background(), &wg, module)
+	wg.Wait()
+	close(s.Results)
+
+	want := []recordedAttempt{{Target: "127.0.0.1:22", Username: "root", Password: "root"}}
+	if got := rec.snapshot(); !reflect.DeepEqual(got, want) {
+		t.Errorf("attempts after the first hit:\n got %+v\nwant %+v", got, want)
+	}
+	if got := len(s.Results); got != 1 {
+		t.Errorf("%d results were reported, want 1", got)
+	}
+}
+
+// TestPipelineNeverReportsTheReachabilityProbe: modules that are probed for
+// reachability only are sent a principal made up on the spot. A service that
+// says yes to it, as a catch-all mail server does to any address, has not
+// handed over a credential.
+func TestPipelineNeverReportsTheReachabilityProbe(t *testing.T) {
+	kinds := map[string]modules.Module{
+		"a module that is given no password":          {UsernameOnly: true},
+		"a module that opts out of the default probe": {SkipDefaultCredProbe: true, DefaultUsername: "root", DefaultPassword: "root"},
+	}
+
+	for name, module := range kinds {
+		t.Run(name, func(t *testing.T) {
+			rec := &recorder{}
+			record := rec.handler()
+			module.DefaultPort = 25
+			module.Handler = func(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *modules.Target, cred *modules.Credential) (bool, error) {
+				_, _ = record(ctx, dialer, timeout, target, cred)
+				return true, nil
+			}
+
+			opts := &Options{Command: "svc", Threads: 1, UsernameList: []string{"alice"}, PasswordList: []string{"p1"}}
+			_, results := runPipeline(t, opts, &module)
+
+			attempts := rec.snapshot()
+			if len(attempts) != 2 || attempts[0].Username == "alice" || attempts[0].Username == "root" {
+				t.Fatalf("attempts = %+v, want a probe as a made-up principal and then alice", attempts)
+			}
+			assertFound(t, results, []found{{"svc", "alice", "p1"}})
+		})
+	}
+}
+
+// TestRunOptionsReachTheModuleFromTheFirstProbeOn: options such as --domain
+// travel to a module on the target. Whichever way a target reaches a module, it
+// has to carry them already, the reachability probe included: the Kerberos
+// modules cannot even ask without a realm.
+func TestRunOptionsReachTheModuleFromTheFirstProbeOn(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		realms []string
+	)
+	handler := func(_ context.Context, _ *utils.ProxyAwareDialer, _ time.Duration, target *modules.Target, _ *modules.Credential) (bool, error) {
+		realm, _ := target.GetExtra(modules.TargetDomainKey)
+		mu.Lock()
+		realms = append(realms, realm)
+		mu.Unlock()
+		return false, nil
+	}
+	module := modules.Module{DefaultPort: 88, Handler: handler}
+
+	paths := map[string]func(t *testing.T, opts *Options){
+		"a module run": func(t *testing.T, opts *Options) {
+			runPipeline(t, opts, &module)
+		},
+		"a spray": func(t *testing.T, opts *Options) {
+			registerTestModule(t, "optionstest-spray", module)
+			opts.Spray, opts.Delay, opts.NoStats, opts.Timeout = true, time.Millisecond, true, time.Second
+			if err := newSprayScanner(opts).RunSpray(context.Background(), "optionstest-spray", "127.0.0.1:88"); err != nil {
+				t.Fatalf("RunSpray: %v", err)
+			}
+		},
+	}
+
+	for name, run := range paths {
+		t.Run(name, func(t *testing.T) {
+			realms = nil
+			run(t, &Options{
+				Command: "svc", Threads: 1, Domain: "corp.local",
+				UsernameList: []string{"alice"}, PasswordList: []string{"p1"},
+			})
+
+			// The probe and the one wordlist pair.
+			if len(realms) != 2 {
+				t.Fatalf("the module was called %d time(s), want 2", len(realms))
+			}
+			for i, realm := range realms {
+				if realm != "corp.local" {
+					t.Errorf("call %d saw the realm %q, want corp.local", i+1, realm)
+				}
+			}
+		})
+	}
+}

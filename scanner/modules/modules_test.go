@@ -45,3 +45,11 @@ func TestNamesListsEveryModuleSorted(t *testing.T) {
 		}
 	}
 }
+
+// The svn module talks to Subversion behind a web server, so its default port
+// is the web's, not svnserve's 3690.
+func TestSVNModuleDefaultsToTheWebPort(t *testing.T) {
+	if got := Modules["svn"].DefaultPort; got != 80 {
+		t.Errorf("svn default port = %d, want 80", got)
+	}
+}

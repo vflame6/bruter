@@ -481,13 +481,7 @@ func readHits(path string) ([]credentialHit, error) {
 		if line == "" {
 			continue
 		}
-		var record struct {
-			Target   string `json:"target"`
-			Port     int    `json:"port"`
-			Protocol string `json:"protocol"`
-			Username string `json:"username"`
-			Password string `json:"password"`
-		}
+		var record scanner.JSONResult
 		if err := json.Unmarshal([]byte(line), &record); err != nil {
 			return nil, fmt.Errorf("parse result %q: %w", line, err)
 		}

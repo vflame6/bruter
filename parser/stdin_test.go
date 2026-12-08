@@ -182,3 +182,22 @@ func TestParseStdin_EveryModuleNameIsAService(t *testing.T) {
 		}
 	}
 }
+
+// TestSvnserveIsNotRoutedToTheWebDAVModule: the svn module speaks Subversion
+// over HTTP. svnserve, which nmap reports as "svn" or "svnserve" on port 3690,
+// is a different protocol, and sending it HTTP requests can only fail.
+func TestSvnserveIsNotRoutedToTheWebDAVModule(t *testing.T) {
+	for _, name := range []string{"svn", "svnserve"} {
+		if module, ok := MapService(name); ok {
+			t.Errorf("nmap service %q is mapped to module %q", name, module)
+		}
+	}
+
+	targets, err := ParseStdin(strings.NewReader("192.0.2.7:3690\n"))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(targets) != 0 {
+		t.Errorf("port 3690 was routed to %+v", targets)
+	}
+}

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"runtime/debug"
@@ -196,32 +197,39 @@ func ParseArgs() string {
 		app.FatalUsage(err.Error())
 	}
 
-	// Check if --version, --help, or --list-services was requested
 	if ctx.SelectedCommand == nil {
-		// Check for flags that work without a command
-		for _, elem := range ctx.Elements {
-			if flag, ok := elem.Clause.(*kingpin.FlagClause); ok {
-				switch flag.Model().Name {
-				case "version", "help", "completion-script-zsh", "completion-script-bash":
-					// Let kingpin handle --version, --help and --completion-script-*
-					if _, err := app.Parse(os.Args[1:]); err != nil {
-						app.FatalUsage(err.Error())
-					}
-					os.Exit(0)
-				case "list-services":
-					printServices()
-					os.Exit(0)
-				}
+		switch commandlessFlag(ctx) {
+		case "list-services":
+			printServices(os.Stdout)
+		case "":
+			// Nothing to act on: show usage
+			app.Usage(os.Args[1:])
+		default:
+			// Let kingpin handle --version, --help and --completion-script-*
+			if _, err := app.Parse(os.Args[1:]); err != nil {
+				app.FatalUsage(err.Error())
 			}
 		}
-
-		// No command and no --version/--help/--list-services, show usage
-		app.Usage(os.Args[1:])
 		os.Exit(0)
 	}
 
 	// Now do the full parse which validates required flags
 	return kingpin.MustParse(app.Parse(os.Args[1:]))
+}
+
+// commandlessFlag names the first flag on the command line that means
+// something without a command: --version, --help, --list-services or a
+// completion script. It returns "" when there is none.
+func commandlessFlag(ctx *kingpin.ParseContext) string {
+	for _, elem := range ctx.Elements {
+		if flag, ok := elem.Clause.(*kingpin.FlagClause); ok {
+			switch name := flag.Model().Name; name {
+			case "version", "help", "completion-script-zsh", "completion-script-bash", "list-services":
+				return name
+			}
+		}
+	}
+	return ""
 }
 
 // everyUsernameCarriesRealm reports whether each supplied username already
@@ -267,11 +275,13 @@ type credentialInputs struct {
 // zero Module, which takes the general rule.
 func missingCredentials(command string, module modules.Module, in credentialInputs) string {
 	switch {
-	case module.EnumOnly:
+	case module.UsernameOnly:
 		// The password is ignored, so requiring -p would only make people
-		// invent one.
-		if in.username == "" && in.combo == "" && !in.defaults {
-			return fmt.Sprintf("%s enumerates accounts and needs --username or --defaults", command)
+		// invent one. --vulns alone will do where the module has a check or a
+		// known account to try with it.
+		checks := in.vulns && len(module.VulnChecks)+len(module.DefaultCreds) > 0
+		if in.username == "" && in.combo == "" && !in.defaults && !checks {
+			return fmt.Sprintf("%s takes no password and needs --username or --defaults", command)
 		}
 	case module.PasswordOnly:
 		// Likewise for -u where the protocol has no user names. A username
@@ -291,6 +301,15 @@ func missingCredentials(command string, module modules.Module, in credentialInpu
 		return "--user-as-pass/--blank/--reversed require --username or --defaults, try --help"
 	}
 	return ""
+}
+
+// mcpStartupNotice is the line the operator sees when the MCP server starts:
+// which hosts a client may test, or that it may test none.
+func mcpStartupNotice(scope *mcpserver.Scope) string {
+	if scope == nil {
+		return "bruter mcp: started without --mcp-scope: credential testing tools are disabled, only read-only tools are exposed"
+	}
+	return "bruter mcp: clients may test " + strings.Join(scope.Entries(), ", ")
 }
 
 // runMCPServer serves the Model Context Protocol on stdio.
@@ -315,10 +334,10 @@ func runMCPServer() error {
 			return err
 		}
 		scope = loaded
-		logger.Infof("mcp server scope: %s", strings.Join(scope.Entries(), ", "))
-	} else {
-		logger.Infof("mcp server started without --mcp-scope: credential testing tools are disabled, only read-only tools are exposed")
 	}
+	// Straight to stderr: the logger is quiet in this mode, and the operator
+	// has to see what the client was, or was not, authorized to test.
+	fmt.Fprintln(os.Stderr, mcpStartupNotice(scope))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -336,17 +355,64 @@ func runMCPServer() error {
 	return nil
 }
 
-// printServices prints all supported modules with their default ports.
-func printServices() {
+// printServices lists all supported modules with their default ports.
+func printServices(w io.Writer) {
 	names := modules.Names()
 
-	fmt.Printf("%-20s %s\n", "SERVICE", "DEFAULT PORT")
-	fmt.Printf("%-20s %s\n", "-------", "------------")
+	_, _ = fmt.Fprintf(w, "%-20s %s\n", "SERVICE", "DEFAULT PORT")
+	_, _ = fmt.Fprintf(w, "%-20s %s\n", "-------", "------------")
 	for _, name := range names {
-		mod := modules.Modules[name]
-		fmt.Printf("%-20s %d\n", name, mod.DefaultPort)
+		_, _ = fmt.Fprintf(w, "%-20s %d\n", name, modules.Modules[name].DefaultPort)
 	}
-	fmt.Printf("\n%d services available\n", len(names))
+	_, _ = fmt.Fprintf(w, "\n%d services available\n", len(names))
+}
+
+// scannerOptions is the parsed command line as the scanner takes it.
+func scannerOptions() scanner.Options {
+	return scanner.Options{
+		Usernames: *usernameFlag,
+		Passwords: *passwordFlag,
+		Defaults:  *defaultsFlag,
+		// --defaults is the built-in wordlists on top of what --vulns runs.
+		Vulns:      *vulnsFlag || *defaultsFlag,
+		UserAsPass: *userAsPassFlag,
+		Blank:      *blankFlag,
+		Reversed:   *reversedFlag,
+
+		Combo:               *comboFlag,
+		ConcurrentServices:  *concurrentServicesFlag,
+		Parallel:            *parallelFlag,
+		Threads:             *threadsFlag,
+		Timeout:             *timeoutFlag,
+		Delay:               *delayFlag,
+		StopOnSuccess:       *stopOnSuccessFlag,
+		GlobalStop:          *globalStopFlag,
+		Retries:             *retryFlag,
+		Proxy:               *proxyFlag,
+		ProxyAuthentication: *proxyAuthFlag,
+		UserAgent:           *userAgentFlag,
+		OutputFileName:      *outputFlag,
+		Verbose:             *verboseFlag,
+		JSON:                *jsonFlag,
+		Iface:               *ifaceFlag,
+		NoStats:             *noStatsFlag,
+		ServiceFilter:       *serviceFilterFlag,
+
+		Spray:              *sprayFlag,
+		Order:              *orderFlag,
+		Jitter:             *jitterFlag,
+		MaxAttemptsPerUser: *maxAttemptsPerUserFlag,
+
+		Domain:     *domainFlag,
+		ResumeFile: *resumeFlag,
+
+		FormPath:    *formPathFlag,
+		FormUser:    *formUserFlag,
+		FormPass:    *formPassFlag,
+		FormFail:    *formFailFlag,
+		FormSuccess: *formSuccessFlag,
+		FormExtra:   *formExtraFlag,
+	}
 }
 
 func main() {
@@ -460,50 +526,7 @@ func main() {
 		PrintBanner()
 	}
 
-	// pass scanner options
-	options := scanner.Options{
-		Usernames:  *usernameFlag,
-		Passwords:  *passwordFlag,
-		Defaults:   *defaultsFlag,
-		Vulns:      *vulnsFlag || *defaultsFlag,
-		UserAsPass: *userAsPassFlag,
-		Blank:      *blankFlag,
-		Reversed:   *reversedFlag,
-
-		Combo:               *comboFlag,
-		ConcurrentServices:  *concurrentServicesFlag,
-		Parallel:            *parallelFlag,
-		Threads:             *threadsFlag,
-		Timeout:             *timeoutFlag,
-		Delay:               *delayFlag,
-		StopOnSuccess:       *stopOnSuccessFlag,
-		GlobalStop:          *globalStopFlag,
-		Retries:             *retryFlag,
-		Proxy:               *proxyFlag,
-		ProxyAuthentication: *proxyAuthFlag,
-		UserAgent:           *userAgentFlag,
-		OutputFileName:      *outputFlag,
-		Verbose:             *verboseFlag,
-		JSON:                *jsonFlag,
-		Iface:               *ifaceFlag,
-		NoStats:             *noStatsFlag,
-		ServiceFilter:       *serviceFilterFlag,
-
-		Spray:              *sprayFlag,
-		Order:              *orderFlag,
-		Jitter:             *jitterFlag,
-		MaxAttemptsPerUser: *maxAttemptsPerUserFlag,
-
-		Domain:     *domainFlag,
-		ResumeFile: *resumeFlag,
-
-		FormPath:    *formPathFlag,
-		FormUser:    *formUserFlag,
-		FormPass:    *formPassFlag,
-		FormFail:    *formFailFlag,
-		FormSuccess: *formSuccessFlag,
-		FormExtra:   *formExtraFlag,
-	}
+	options := scannerOptions()
 	// try to create scanner
 	s, err := scanner.NewScanner(&options)
 	if err != nil {

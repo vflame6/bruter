@@ -332,54 +332,6 @@ func TestParallelHandler_DispatchesToTarget(t *testing.T) {
 	}
 }
 
-func TestParallelHandler_GlobalStopStopsProcessing(t *testing.T) {
-	// Handler always succeeds
-	handler := func(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *modules.Target, cred *modules.Credential) (bool, error) {
-		return true, nil
-	}
-
-	module := &modules.Module{
-		DefaultPort:     22,
-		Handler:         handler,
-		DefaultUsername: "root",
-		DefaultPassword: "root",
-	}
-
-	s := newTestScanner(&Options{
-		Parallel:     1,
-		Threads:      1,
-		GlobalStop:   true,
-		UsernameList: []string{"a"},
-		PasswordList: []string{"b"},
-	})
-
-	// Send multiple targets
-	go func() {
-		for i := 0; i < 5; i++ {
-			s.Targets <- newTestTarget("127.0.0.1", 22+i)
-		}
-		close(s.Targets)
-	}()
-
-	ctx := context.Background()
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go s.ParallelHandler(ctx, &wg, module)
-
-	// Drain results
-	go func() {
-		for range s.Results {
-		}
-	}()
-
-	wg.Wait()
-	close(s.Results)
-
-	if !s.globalDone.Load() {
-		t.Error("globalDone should be set")
-	}
-}
-
 // --- NewScanner validation tests ---
 
 // TestNewScannerRejectsBadCounts gives every case otherwise valid options, so

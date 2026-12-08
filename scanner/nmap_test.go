@@ -389,7 +389,7 @@ func TestAllModeGivesEachKindOfModuleTheCredentialsItReads(t *testing.T) {
 	if got := triedOn(rec, "192.0.2.5:5900", "root"); got != nil {
 		t.Errorf("vnc was given the username root: %q", got)
 	}
-	// An enumeration module tries each account once, with no password.
+	// A module that takes no password tries each account once.
 	if got := triedOn(rec, "192.0.2.6:25", "root"); !reflect.DeepEqual(got, []string{""}) {
 		t.Errorf("smtp-enum tried %q for root, want one attempt with no password", got)
 	}

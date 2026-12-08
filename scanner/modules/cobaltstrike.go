@@ -14,19 +14,24 @@ import (
 // Packet layout (261 bytes):
 //
 //	[0..3]   = 0x00 0x00 0xBE 0xEF  (magic header)
-//	[4]      = len(password) as uint8
+//	[4]      = len(password) as uint8, so at most 255
 //	[5..260] = password bytes, zero-padded to 256 bytes
 //
 // Server responds with 4 bytes: [0x00, 0x00, 0xCA, 0xFE] = success, anything else = fail.
 //
 // credential.Username is unused — CS uses only a shared team password.
 func CobaltStrikeHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
+	// The packet has one byte for the password's length. A longer password
+	// cannot be the team server's, and sending it with the length wrapped
+	// round would test a different one.
+	pass := []byte(credential.Password)
+	if len(pass) > 255 {
+		return false, nil
+	}
+
 	addr := target.Addr()
 
-	tlsCfg := utils.GetTLSConfig()
-	tlsCfg.ServerName = "" // CS uses self-signed cert; hostname verification skipped
-
-	conn, err := dialer.DialTLSContext(ctx, "tcp", addr, tlsCfg)
+	conn, err := dialer.DialTLSContext(ctx, "tcp", addr, utils.GetTLSConfig())
 	if err != nil {
 		return false, err
 	}
@@ -34,20 +39,12 @@ func CobaltStrikeHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, ti
 
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 
-	// Build 261-byte packet.
-	pass := []byte(credential.Password)
-	if len(pass) > 256 {
-		pass = pass[:256]
-	}
-
+	// Build the 261-byte packet; what the password does not fill stays zero.
 	var buf [261]byte
-	buf[0] = 0x00
-	buf[1] = 0x00
 	buf[2] = 0xBE
 	buf[3] = 0xEF
-	buf[4] = byte(len(pass)) // the protocol carries the length in one byte
+	buf[4] = byte(len(pass))
 	copy(buf[5:], pass)
-	// Remaining bytes (buf[5+len(pass):]) are already zero from var declaration.
 
 	if _, err = conn.Write(buf[:]); err != nil {
 		return false, err

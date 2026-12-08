@@ -1,6 +1,7 @@
 package modules
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -193,6 +194,10 @@ func readTSRequest(conn net.Conn) (tsRequest, error) {
 // that accepts the logon replies with its own sealed proof. One that rejects
 // it replies with a status code, or says nothing and ends the connection.
 //
+// The server's proof is what makes an acceptance believable: the session keys
+// it is sealed with come out of the account's password, so an endpoint that
+// does not know the password cannot produce it.
+//
 // where names the server in log lines about what a status code revealed.
 func credSSPLogon(conn *tls.Conn, where, domain, username, password string) (bool, error) {
 	serverKey, err := tlsSubjectPublicKey(conn)
@@ -218,23 +223,25 @@ func credSSPLogon(conn *tls.Conn, where, domain, username, password string) (boo
 		return false, err
 	}
 
+	// Each side shows the other that it sees the same TLS public key. From
+	// version 5 that is a hash over the key and a nonce the client picks.
+	// Older servers are sent the key itself and answer with its first byte
+	// incremented.
 	request := tsRequest{Version: credSSPVersion, NegoTokens: []tsNegoToken{{authenticate}}}
+	var clientProof, serverProof []byte
 	if min(reply.Version, credSSPVersion) >= 5 {
-		nonce := make([]byte, 32)
-		if _, err := rand.Read(nonce); err != nil {
+		request.ClientNonce = make([]byte, 32)
+		if _, err := rand.Read(request.ClientNonce); err != nil {
 			return false, err
 		}
-		binding := sha256.New()
-		binding.Write([]byte("CredSSP Client-To-Server Binding Hash\x00"))
-		binding.Write(nonce)
-		binding.Write(serverKey)
-
-		request.ClientNonce = nonce
-		request.PubKeyAuth = session.seal(binding.Sum(nil))
+		clientProof = credSSPBindingHash("Client-To-Server", request.ClientNonce, serverKey)
+		serverProof = credSSPBindingHash("Server-To-Client", request.ClientNonce, serverKey)
 	} else {
-		// Older servers are sent the public key itself.
-		request.PubKeyAuth = session.seal(serverKey)
+		clientProof = serverKey
+		serverProof = bytes.Clone(serverKey)
+		serverProof[0]++
 	}
+	request.PubKeyAuth = session.seal(clientProof)
 	if err := writeTSRequest(conn, request); err != nil {
 		return false, err
 	}
@@ -255,6 +262,10 @@ func credSSPLogon(conn *tls.Conn, where, domain, username, password string) (boo
 		}
 		return logonStatusVerdict(uint32(verdict.ErrorCode), where, account)
 	case len(verdict.PubKeyAuth) > 0:
+		proof, err := session.open(verdict.PubKeyAuth)
+		if err != nil || !bytes.Equal(proof, serverProof) {
+			return false, errors.New("credssp: the server accepted the logon without a valid proof that it holds the session keys, so its answer says nothing about the password")
+		}
 		return true, nil
 	default:
 		return false, errors.New("credssp: the server's reply neither accepts nor refuses the logon")
@@ -311,8 +322,20 @@ func logonStatusVerdict(status uint32, where, account string) (bool, error) {
 	}
 }
 
+// credSSPBindingHash is the proof one side gives of the public key it sees
+// (MS-CSSP 3.1.5, protocol version 5 and later). direction names the sender.
+func credSSPBindingHash(direction string, nonce, publicKey []byte) []byte {
+	binding := sha256.New()
+	binding.Write([]byte("CredSSP " + direction + " Binding Hash\x00"))
+	binding.Write(nonce)
+	binding.Write(publicKey)
+	return binding.Sum(nil)
+}
+
 // tlsSubjectPublicKey returns the server certificate's public key in the form
-// CredSSP binds to: the contents of the subjectPublicKey bit string.
+// CredSSP binds to: the contents of the subjectPublicKey bit string. A TLS
+// handshake only completes with an RSA, ECDSA or Ed25519 certificate, so the
+// key is never empty.
 func tlsSubjectPublicKey(conn *tls.Conn) ([]byte, error) {
 	certificates := conn.ConnectionState().PeerCertificates
 	if len(certificates) == 0 {

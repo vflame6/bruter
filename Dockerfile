@@ -12,7 +12,7 @@ RUN go build -trimpath -ldflags="-s -w" -o bruter .
 # Release
 FROM alpine:latest
 RUN apk upgrade --no-cache \
-    && apk add --no-cache bind-tools ca-certificates
+    && apk add --no-cache ca-certificates
 RUN adduser -D -u 1000 -s /sbin/nologin app
 USER app
 COPY --from=go_builder /app/bruter /usr/local/bin

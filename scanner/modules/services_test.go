@@ -603,14 +603,21 @@ func fakeAMQP(t *testing.T, behaviour string) *Target {
 			return
 		}
 
-		switch behaviour {
-		case "refuses the logon":
-			// connection.close 403, as RabbitMQ answers a bad password.
-			text := "ACCESS_REFUSED - Login was refused using authentication mechanism PLAIN."
-			refusal := append(binary.BigEndian.AppendUint16(nil, 403), byte(len(text)))
+		// connection.close with a reply code and text, then the client's close-ok.
+		closeWith := func(code uint16, text string) {
+			refusal := append(binary.BigEndian.AppendUint16(nil, code), byte(len(text)))
 			refusal = append(append(refusal, text...), 0, 0, 0, 0)
 			_, _ = conn.Write(amqpMethod(10, 50, refusal))
 			_, _, _ = readAMQPMethod(conn)
+		}
+
+		switch behaviour {
+		case "refuses the logon":
+			// As RabbitMQ answers a bad password.
+			closeWith(403, "ACCESS_REFUSED - Login was refused using authentication mechanism PLAIN.")
+			return
+		case "is shutting down":
+			closeWith(320, "CONNECTION_FORCED - broker forced connection closure with reason 'shutdown'")
 			return
 		case "goes quiet after the logon":
 			<-release
@@ -622,6 +629,11 @@ func fakeAMQP(t *testing.T, behaviour string) *Target {
 			return
 		}
 		if class, method, err := readAMQPMethod(conn); err != nil || class != 10 || method != 40 { // open
+			return
+		}
+		if behaviour == "accepts the logon but not the virtual host" {
+			// As RabbitMQ answers an account with no permissions on "/".
+			closeWith(530, "NOT_ALLOWED - access to vhost '/' refused for user 'guest'")
 			return
 		}
 		_, _ = conn.Write(amqpMethod(10, 41, []byte{0})) // open-ok: logged on
@@ -648,6 +660,12 @@ func TestAMQPHandlerReadsTheBrokersVerdict(t *testing.T) {
 	}{
 		{"accepts", true, false},
 		{"refuses the logon", false, false},
+		// The broker turns to the virtual host only once the password has
+		// passed, so being refused there still proves the password.
+		{"accepts the logon but not the virtual host", true, false},
+		// Any other reason to close the connection says nothing about the
+		// password, either way.
+		{"is shutting down", false, true},
 		// A broker that says nothing has not judged the password.
 		{"goes quiet after the logon", false, true},
 		// The logon is settled at open-ok; a broker that then ignores the

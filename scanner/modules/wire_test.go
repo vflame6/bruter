@@ -3,12 +3,18 @@ package modules
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/vflame6/bruter/utils"
 )
 
 // Wire-level tests for the handlers that speak a protocol by hand. Each one
@@ -76,51 +82,196 @@ func (c *capture) get() []byte {
 	return c.data
 }
 
-func TestRServicesSendTheirHandshakeAndTrustTheStatusByte(t *testing.T) {
-	services := []struct {
-		name    string
-		handler ModuleHandler
-		// The request the service expects for user alice, password secret.
-		// rlogin and rsh carry no password: the client user name goes twice.
-		request string
-	}{
-		{"rexec", RexecHandler, "\x00\x00alice\x00secret\x00id\x00"},
-		{"rlogin", RloginHandler, "\x00alice\x00alice\x00vt100/9600\x00"},
-		{"rsh", RshHandler, "0\x00alice\x00alice\x00id\x00"},
-	}
-	replies := []struct {
-		name    string
-		reply   []byte // nil closes the connection without answering
-		want    bool
-		wantErr bool
-	}{
-		{"accepted", []byte{0x00}, true, false},
-		{"refused", []byte{0x01}, false, false},
-		{"no answer", nil, false, true},
-	}
+// --- the BSD r-services ---
+//
+// The replies below are what the netkit servers of a current Linux
+// distribution send, recorded from in.rexecd, in.rshd and in.rlogind.
 
-	for _, service := range services {
-		for _, reply := range replies {
-			t.Run(service.name+"/"+reply.name, func(t *testing.T) {
-				var got capture
-				target := startServer(t, func(conn net.Conn) {
-					request := make([]byte, len(service.request))
-					if _, err := io.ReadFull(conn, request); err != nil {
-						return
-					}
-					got.set(request)
-					_, _ = conn.Write(reply.reply)
-				})
+// rservScript is one scripted r-service: it reads a request of the expected
+// length, records it, and then plays its reply.
+type rservScript struct {
+	request string // what the client is expected to send
+	reply   func(conn net.Conn)
+}
 
-				ok, err := attempt(t, service.handler, target, "alice", "secret")
-				if ok != reply.want || (err != nil) != reply.wantErr {
-					t.Errorf("handler returned (%v, %v), want (%v, error: %v)", ok, err, reply.want, reply.wantErr)
-				}
-				if !bytes.Equal(got.get(), []byte(service.request)) {
-					t.Errorf("request on the wire = %q, want %q", got.get(), service.request)
-				}
-			})
+func (s rservScript) serve(t *testing.T, got *capture) *Target {
+	return startServer(t, func(conn net.Conn) {
+		request := make([]byte, len(s.request))
+		if _, err := io.ReadFull(conn, request); err != nil {
+			return
 		}
+		got.set(request)
+		if s.reply != nil {
+			s.reply(conn)
+		}
+	})
+}
+
+// says answers with fixed bytes and then closes.
+func says(reply string) func(net.Conn) {
+	return func(conn net.Conn) { _, _ = conn.Write([]byte(reply)) }
+}
+
+// saysAndWaits answers in the given pieces, a moment apart, and then keeps the
+// connection open the way a login session waiting for input does.
+func saysAndWaits(pieces ...string) func(net.Conn) {
+	return func(conn net.Conn) {
+		for _, piece := range pieces {
+			_, _ = conn.Write([]byte(piece))
+			time.Sleep(20 * time.Millisecond)
+		}
+		_, _ = io.Copy(io.Discard, conn)
+	}
+}
+
+// dialed connects to a scripted server the plain way. The functions under
+// test take a connection, because the handlers themselves insist on a
+// reserved source port, which not every machine running the tests can bind.
+func dialed(t *testing.T, target *Target) net.Conn {
+	t.Helper()
+	conn, err := net.Dial("tcp", target.Addr())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	return conn
+}
+
+type rservCase struct {
+	name    string
+	reply   func(net.Conn)
+	want    bool
+	wantErr string // a fragment of the error; "" for none
+}
+
+func runRservCases(t *testing.T, request string, exchange func(conn net.Conn) (bool, error), cases []rservCase) {
+	t.Helper()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got capture
+			target := rservScript{request: request, reply: tc.reply}.serve(t, &got)
+
+			ok, err := exchange(dialed(t, target))
+			if ok != tc.want {
+				t.Errorf("verdict = %v, want %v (error: %v)", ok, tc.want, err)
+			}
+			switch {
+			case tc.wantErr == "" && err != nil:
+				t.Errorf("unexpected error: %v", err)
+			case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
+				t.Errorf("error = %v, want one containing %q", err, tc.wantErr)
+			}
+			if !bytes.Equal(got.get(), []byte(request)) {
+				t.Errorf("request on the wire = %q, want %q", got.get(), request)
+			}
+		})
+	}
+}
+
+// rexec: an empty port for the stderr stream, then user, password and
+// command, each ended by a NUL.
+func TestRexecLogonSendsTheAccountAndReadsTheVerdict(t *testing.T) {
+	exchange := func(conn net.Conn) (bool, error) { return rexecLogon(conn, "alice", "secret") }
+
+	runRservCases(t, "\x00alice\x00secret\x00id\x00", exchange, []rservCase{
+		{name: "accepted", reply: says("\x00uid=1000(alice) gid=1000(alice)\n"), want: true},
+		{name: "refused in words", reply: says("\x01Login incorrect.\n")},
+		{name: "wrong password in words", reply: says("\x01Password incorrect.\n")},
+		// A server built with PAM turns a logon down by hanging up.
+		{name: "refused by hanging up", reply: nil},
+		// The server has 15 characters of room for each; a longer value
+		// cannot be an account's.
+		{name: "a user name the server has no room for", reply: says("\x01username too long\n")},
+		{name: "a password the server has no room for", reply: says("\x01password too long\n")},
+		// Not about the account: this server will not serve the client at all.
+		{name: "client turned away", reply: says("\x01Where are you?\n"), wantErr: "Where are you?"},
+		{name: "another service on the port", reply: says("SSH-2.0-OpenSSH_9.6\r\n"), wantErr: "rexec"},
+		// Its words are those of a refusal, but it is not rexec speaking.
+		{name: "another service refusing a logon", reply: says("530 Login incorrect.\r\n"), wantErr: "530 Login incorrect."},
+	})
+}
+
+func TestRexecHandlerGoesThroughTheLogon(t *testing.T) {
+	var got capture
+	target := rservScript{request: "\x00alice\x00secret\x00id\x00", reply: says("\x00uid=1000(alice)\n")}.serve(t, &got)
+
+	ok, err := attempt(t, RexecHandler, target, "alice", "secret")
+	if !ok || err != nil {
+		t.Errorf("handler returned (%v, %v), want (true, nil)", ok, err)
+	}
+}
+
+// rsh: a port for stderr, the user on the client, the user on the server and a
+// command. No password: the server decides from its trust files.
+func TestRshTrustSendsTheUserTwiceAndReadsTheVerdict(t *testing.T) {
+	exchange := func(conn net.Conn) (bool, error) { return rshTrusted(conn, "alice") }
+
+	runRservCases(t, "0\x00alice\x00alice\x00id\x00", exchange, []rservCase{
+		{name: "trusted", reply: says("\x00uid=1000(alice) gid=1000(alice)\n"), want: true},
+		{name: "not trusted", reply: says("\x01Permission denied.\n")},
+		{name: "no such user", reply: says("\x01Login incorrect.\n")},
+		{name: "a user name the server has no room for", reply: says("\x01remuser too long\n")},
+		// What rshd does to a connection from an ordinary source port.
+		{name: "hung up on", reply: nil, wantErr: "source port"},
+		{name: "client turned away", reply: says("\x01Where are you?\n"), wantErr: "Where are you?"},
+		{name: "another service on the port", reply: says("SSH-2.0-OpenSSH_9.6\r\n"), wantErr: "rsh"},
+		{name: "another service refusing a logon", reply: says("530 Login incorrect.\r\n"), wantErr: "530 Login incorrect."},
+	})
+}
+
+// rlogin: the same two user names and a terminal type. The server answers
+// with a zero byte whoever asks; what follows is a shell for a trusted user
+// and a password prompt for everyone else.
+func TestRloginTrustTellsAShellFromAPasswordPrompt(t *testing.T) {
+	// The connection's own deadline is two seconds away. A verdict has to come
+	// well before that: once a session has gone quiet there is nothing more to
+	// wait for, and waiting out the timeout would cost that long per finding.
+	exchange := func(conn net.Conn) (bool, error) {
+		start := time.Now()
+		trusted, err := rloginTrusted(conn, "alice", 150*time.Millisecond)
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Errorf("the verdict took %s, want it soon after the session went quiet", elapsed.Round(time.Millisecond))
+		}
+		return trusted, err
+	}
+
+	runRservCases(t, "\x00alice\x00alice\x00vt100/9600\x00", exchange, []rservCase{
+		{name: "trusted", reply: saysAndWaits("\x00Welcome to Ubuntu 22.04.5 LTS\r\n", "\r\nLast login: Mon Dec  7\r\n", "$ "), want: true},
+		{name: "trusted, the account's shell exits at once", reply: says("\x00This account is currently not available.\r\n"), want: true},
+		{name: "not trusted", reply: saysAndWaits("\x00Password: ")},
+		{name: "not trusted, the prompt comes late", reply: saysAndWaits("\x00", "\r\n", "Password: ")},
+		{name: "a user name the server has no room for", reply: says("\x01rlogind: remuser too long.\r\n")},
+		// What rlogind does to a connection from an ordinary source port.
+		{name: "client turned away", reply: says("\x01rlogind: Permission denied.\r\n"), wantErr: "Permission denied"},
+		{name: "accepted and then nothing", reply: says("\x00"), wantErr: "rlogin"},
+		{name: "hung up on", reply: nil, wantErr: "rlogin"},
+		{name: "another service on the port", reply: says("SSH-2.0-OpenSSH_9.6\r\n"), wantErr: "rlogin"},
+	})
+}
+
+// TestRshAndRloginConnectFromAReservedPort: the servers do not even answer a
+// client on an ordinary source port, so that is where the handlers have to
+// come from. Where this machine cannot bind one, they must say so.
+func TestRshAndRloginConnectFromAReservedPort(t *testing.T) {
+	handlers := map[string]ModuleHandler{"rsh": RshHandler, "rlogin": RloginHandler}
+
+	for name, handler := range handlers {
+		t.Run(name, func(t *testing.T) {
+			var sourcePort atomic.Int64
+			target := startServer(t, func(conn net.Conn) {
+				sourcePort.Store(int64(conn.RemoteAddr().(*net.TCPAddr).Port))
+				_, _ = conn.Write([]byte("\x01Permission denied.\n"))
+			})
+
+			_, err := attempt(t, handler, target, "alice", "")
+			if errors.Is(err, utils.ErrReservedPortRefused) {
+				t.Skip("this system keeps ports below 1024 for root; the handler reported it")
+			}
+			if port := sourcePort.Load(); port < 512 || port > 1023 {
+				t.Errorf("the server was contacted from source port %d, want one from 512 to 1023 (handler error: %v)", port, err)
+			}
+		})
 	}
 }
 
@@ -278,6 +429,106 @@ func TestMemcachedHandlerSendsSASLPlainAndReadsTheStatus(t *testing.T) {
 			}
 			if !bytes.Equal(got.get(), wantRequest) {
 				t.Errorf("request on the wire = % x, want % x", got.get(), wantRequest)
+			}
+		})
+	}
+}
+
+// TestSOCKS5HandlerDoesNotSendWhatTheProtocolCannotCarry: RFC 1929 gives the
+// username and the password one length byte each. A longer value cannot be a
+// valid credential, and sending it with a wrapped length would test some other
+// one.
+func TestSOCKS5HandlerDoesNotSendWhatTheProtocolCannotCarry(t *testing.T) {
+	long := strings.Repeat("x", 256)
+
+	for name, cred := range map[string][2]string{
+		"long username": {long, "secret"},
+		"long password": {"alice", long},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var connections atomic.Int32
+			target := startServer(t, func(conn net.Conn) {
+				connections.Add(1)
+				_, _ = io.Copy(io.Discard, conn)
+			})
+
+			ok, err := attempt(t, SOCKS5Handler, target, cred[0], cred[1])
+			if ok || err != nil {
+				t.Errorf("handler returned (%v, %v), want (false, nil)", ok, err)
+			}
+			if n := connections.Load(); n != 0 {
+				t.Errorf("%d connection(s) were opened for a credential the protocol cannot carry", n)
+			}
+		})
+	}
+
+	// 255 bytes is the most each field holds, and has to go out intact.
+	var got capture
+	target := socks5Server(t, &got, []byte{0x05, 0x02}, 0x00)
+	longest := strings.Repeat("y", 255)
+	if ok, err := attempt(t, SOCKS5Handler, target, longest, "secret"); !ok || err != nil {
+		t.Fatalf("handler returned (%v, %v) for a 255-byte username, want (true, nil)", ok, err)
+	}
+	if want := "\x05\x01\x02\x01\xff" + longest + "\x06secret"; string(got.get()) != want {
+		t.Errorf("a 255-byte username did not reach the server intact (%d bytes on the wire, want %d)", len(got.get()), len(want))
+	}
+}
+
+func TestCobaltStrikeHandlerSendsTheTeamPassword(t *testing.T) {
+	certificate := newFakeNLA(t).certificate
+	accept := []byte{0x00, 0x00, 0xca, 0xfe}
+
+	teamServer := func(got *capture, reply []byte, connections *atomic.Int32) *Target {
+		return encrypted(startServer(t, func(raw net.Conn) {
+			connections.Add(1)
+			conn := tls.Server(raw, &tls.Config{Certificates: []tls.Certificate{certificate}})
+			packet := make([]byte, 261)
+			if _, err := io.ReadFull(conn, packet); err != nil {
+				return
+			}
+			got.set(packet)
+			_, _ = conn.Write(reply)
+		}))
+	}
+
+	// Magic 0000BEEF, one length byte, the password padded to 256 bytes.
+	packetFor := func(password string) []byte {
+		packet := make([]byte, 261)
+		copy(packet, []byte{0x00, 0x00, 0xbe, 0xef, byte(len(password))})
+		copy(packet[5:], password)
+		return packet
+	}
+
+	cases := []struct {
+		name     string
+		password string
+		reply    []byte
+		want     bool
+		sent     bool
+	}{
+		{"accepted", "teamserver", accept, true, true},
+		{"refused", "teamserver", []byte{0, 0, 0, 0}, false, true},
+		{"longest password the length byte holds", strings.Repeat("p", 255), accept, true, true},
+		// One byte more and the length would wrap to zero: not a password the
+		// protocol can express, so nothing is sent.
+		{"password too long for the length byte", strings.Repeat("p", 256), accept, false, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got capture
+			var connections atomic.Int32
+			target := teamServer(&got, tc.reply, &connections)
+
+			ok, err := attempt(t, CobaltStrikeHandler, target, "", tc.password)
+			if ok != tc.want || err != nil {
+				t.Errorf("handler returned (%v, %v), want (%v, nil)", ok, err, tc.want)
+			}
+			switch {
+			case tc.sent && !bytes.Equal(got.get(), packetFor(tc.password)):
+				t.Errorf("packet on the wire does not carry the password as given (length byte %d)", got.get()[4:5])
+			case !tc.sent && connections.Load() != 0:
+				t.Errorf("%d connection(s) were opened for a password the protocol cannot carry", connections.Load())
 			}
 		})
 	}

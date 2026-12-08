@@ -52,7 +52,6 @@ var portServiceMap = map[int]string{
 	902:   "vmauthd",
 	2002:  "rpcap",
 	3050:  "firebird",
-	3690:  "svn",
 	4899:  "radmin",
 	5060:  "sip",
 	5984:  "couchdb",

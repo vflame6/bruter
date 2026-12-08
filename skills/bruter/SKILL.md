@@ -54,10 +54,12 @@ Rules:
 
 ## Via the CLI
 
-Pick a module and give it targets plus wordlists:
+Pick a module and give it targets plus wordlists. A target is a host or
+`host:port`; pass several as a comma-separated list or as a file with one per
+line. CIDR ranges are not expanded: list the hosts.
 
 ```shell
-bruter ssh -t 10.10.20.0/24 -u users.txt -p passwords.txt
+bruter ssh -t targets.txt -u users.txt -p passwords.txt
 bruter mysql -t 10.10.20.31:3306 --defaults
 ```
 
@@ -74,7 +76,8 @@ wordlist attempt — a good, quiet first pass:
 bruter all -n scan.xml --vulns
 ```
 
-Add `-j` for JSONL on stdout and `-o results.txt` to keep a copy.
+Add `-j` to get each hit as a JSON line, and `-o results.txt` to save hits to
+a file. With both, the JSON lines go to the file and are not printed.
 
 ## Password spraying against Active Directory
 
@@ -115,8 +118,10 @@ bruter kerberos -t dc01.corp.local --domain corp.local -u users.txt -p pw.txt --
 ```
 
 `-p` is optional for `kerberos-enum` and `smtp-enum`: they ignore the password.
-The reverse holds for `snmp`, `vnc`, `radmin`, `s7` and `cobaltstrike`, whose
-protocols have no user names: give them `-p` alone.
+So do `rsh` and `rlogin`, which test whether the target trusts this host for a
+user; both must run as root, because their servers only answer a client on a
+source port below 1024. The reverse holds for `snmp`, `vnc`, `radmin`, `s7` and
+`cobaltstrike`, whose protocols have no user names: give them `-p` alone.
 
 Run `kerberos-enum` first: it is free in lockout terms, it tells you which
 names are real before you spend attempts on them, and it flags accounts with
@@ -127,7 +132,7 @@ Both modules need a realm, from `--domain` or usernames written as
 
 ## Reading the output
 
-A successful login is reported as `host:port username:password`. With `-j` each
+A successful login is reported as `[module] host:port [username] [password]`. With `-j` each
 hit is one JSON object. `--vulns` findings name the check that fired
 (`null-session`, `anonymous-bind`, `no-auth`, …).
 

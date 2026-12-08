@@ -78,8 +78,9 @@ func SendCredentials(ctx context.Context, credentials chan *modules.Credential, 
 	}
 }
 
-// jsonResult is the schema for JSONL output.
-type jsonResult struct {
+// JSONResult is one line of --json output. It is exported for the callers
+// that read a results file back, so that they parse what GetResults writes.
+type JSONResult struct {
 	Target    string `json:"target"`
 	Port      int    `json:"port"`
 	Protocol  string `json:"protocol"`
@@ -101,7 +102,7 @@ func GetResults(results chan *Result, outputFile *os.File, wg *sync.WaitGroup, s
 		successes.Add(1)
 
 		if jsonMode {
-			jr := jsonResult{
+			jr := JSONResult{
 				Target:    result.OriginalTarget,
 				Port:      result.Port,
 				Protocol:  result.Command,

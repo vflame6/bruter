@@ -11,6 +11,12 @@ import (
 // dnsCache caches hostname → resolved IP to avoid repeated DNS lookups.
 var dnsCache sync.Map // map[string]net.IP
 
+// lookupHost resolves a name. It is a variable so that tests can answer in
+// place of the system resolver.
+var lookupHost = net.LookupHost
+
+// LookupAddr returns the address a target names: the address itself, or the
+// first one its host name resolves to.
 func LookupAddr(addr string) (net.IP, error) {
 	ip := net.ParseIP(addr)
 	if ip != nil {
@@ -22,7 +28,7 @@ func LookupAddr(addr string) (net.IP, error) {
 		return cached.(net.IP), nil
 	}
 
-	ips, err := net.LookupHost(addr)
+	ips, err := lookupHost(addr)
 	if err != nil {
 		return nil, err
 	}

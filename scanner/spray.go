@@ -14,6 +14,7 @@ import (
 
 	"github.com/vflame6/bruter/logger"
 	"github.com/vflame6/bruter/scanner/modules"
+	"github.com/vflame6/bruter/utils"
 )
 
 // Credential ordering modes for Options.Order.
@@ -332,12 +333,12 @@ func (s *Scanner) RunSpray(ctx context.Context, command, targets string) error {
 		logger.Infof("spray round %d/%d: %s=%q across %d credential(s) and %d host(s)",
 			i+1, len(rounds), s.orderLabel(), round.Key, len(round.Creds), len(live))
 
-		dispatched := s.runSprayRound(ctx, &module, live, round, budget)
+		attempts := s.runSprayRound(ctx, &module, live, round, budget)
 
 		// A round boundary is the natural place to make the checkpoint
 		// durable: the next thing that happens is a long sleep.
 		s.Opts.State.Flush()
-		logger.Debugf("spray round %d dispatched %d attempt(s)", i+1, dispatched)
+		logger.Debugf("spray round %d made %d attempt(s)", i+1, attempts)
 
 		// Abort on the budget itself, not on an empty round: a round can also
 		// come out empty because --resume already covered it or because every
@@ -449,8 +450,7 @@ func (s *Scanner) probeReachable(ctx context.Context, module *modules.Module, ta
 }
 
 // runSprayRound tries every credential in the round against every live target
-// and returns how many attempts were dispatched. A return of zero while
-// --max-attempts-per-user is set means no account has budget left.
+// and returns how many attempts were made.
 func (s *Scanner) runSprayRound(
 	ctx context.Context,
 	module *modules.Module,
@@ -459,8 +459,8 @@ func (s *Scanner) runSprayRound(
 	budget *AccountBudget,
 ) int64 {
 	var (
-		dispatched atomic.Int64
-		wg         sync.WaitGroup
+		attempts atomic.Int64
+		wg       sync.WaitGroup
 	)
 
 	sem := make(chan struct{}, s.Opts.Parallel)
@@ -486,7 +486,20 @@ func (s *Scanner) runSprayRound(
 			credCh := make(chan *modules.Credential, s.Opts.Threads*BufferMultiplier)
 			done := make(chan struct{})
 
+			// An attempt is charged to its account when it is queued. charged
+			// lists them; sent marks the ones a worker went on to make.
+			var (
+				charged []*modules.Credential
+				sent    sync.Map
+			)
+			handler := func(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *modules.Target, cred *modules.Credential) (bool, error) {
+				sent.Store(cred, struct{}{})
+				return module.Handler(ctx, dialer, timeout, target, cred)
+			}
+
+			queued := make(chan struct{})
 			go func() {
+				defer close(queued)
 				defer close(credCh)
 				for _, cred := range round.Creds {
 					// Check the checkpoint before the budget: a resumed run
@@ -501,7 +514,7 @@ func (s *Scanner) runSprayRound(
 					cred := cred
 					select {
 					case credCh <- &cred:
-						dispatched.Add(1)
+						charged = append(charged, &cred)
 					case <-done:
 						budget.refund(cred.Username)
 						return
@@ -515,24 +528,29 @@ func (s *Scanner) runSprayRound(
 			var threadWg sync.WaitGroup
 			for i := 0; i < s.Opts.Threads; i++ {
 				threadWg.Add(1)
-				go s.ThreadHandler(ctx, &threadWg, credCh, module.Handler, target)
+				go s.ThreadHandler(ctx, &threadWg, credCh, handler, target)
 			}
 			threadWg.Wait()
 			close(done)
+			<-queued
 
-			// Credentials still queued when the workers stopped were charged
-			// to their account but never tried. Hand the budget back, or a run
-			// cut short by --stop-on-success or cancellation would report
-			// accounts as spent and abort the campaign early.
-			for cred := range credCh {
-				budget.refund(cred.Username)
-				dispatched.Add(-1)
+			// Whatever was charged but never sent goes back to its account:
+			// attempts still in the queue, and those a worker had taken off it
+			// just as --stop-on-success, the retry limit or cancellation ended
+			// the host. Kept, they would have the campaign skip these accounts
+			// on other hosts and report them as spent.
+			for _, cred := range charged {
+				if _, made := sent.Load(cred); made {
+					attempts.Add(1)
+				} else {
+					budget.refund(cred.Username)
+				}
 			}
 		}(target)
 	}
 
 	wg.Wait()
-	return dispatched.Load()
+	return attempts.Load()
 }
 
 // sprayPause waits --delay with a random offset of up to --jitter either way.

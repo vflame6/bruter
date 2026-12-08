@@ -37,9 +37,7 @@ tmp/
 dist/
 completions/
 .DS_Store
-docs/
-TESTING.md
-ARCHITECTURE.md
-review/
+
+# agent tooling scratch
 .claude/
 .superpowers/

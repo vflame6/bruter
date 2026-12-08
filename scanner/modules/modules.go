@@ -135,7 +135,7 @@ var Modules = map[string]Module{
 	},
 	"kerberos-enum": {
 		Help:        "Kerberos user enumeration and AS-REP roastable account discovery, submits no password (port 88, needs --domain)",
-		DefaultPort: 88, Handler: KerberosEnumHandler, EnumOnly: true,
+		DefaultPort: 88, Handler: KerberosEnumHandler, UsernameOnly: true,
 	},
 	"influxdb": {
 		Help:        "InfluxDB module (port 8086)",
@@ -261,8 +261,8 @@ var Modules = map[string]Module{
 		DefaultPort: 512, Handler: RexecHandler, DefaultUsername: "root", DefaultPassword: "root",
 	},
 	"rlogin": {
-		Help:        "BSD rlogin module (port 513)",
-		DefaultPort: 513, Handler: RloginHandler, DefaultUsername: "root", DefaultPassword: "",
+		Help:        "BSD rlogin host trust module (port 513, run as root)",
+		DefaultPort: 513, Handler: RloginHandler, UsernameOnly: true,
 		VulnChecks: []VulnCheck{
 			{Name: "no-auth", Handler: RloginHandler, Creds: []Credential{
 				{Username: "root", Password: ""},
@@ -277,8 +277,8 @@ var Modules = map[string]Module{
 		},
 	},
 	"rsh": {
-		Help:        "BSD rsh module (port 514)",
-		DefaultPort: 514, Handler: RshHandler, DefaultUsername: "root", DefaultPassword: "",
+		Help:        "BSD rsh host trust module (port 514, run as root)",
+		DefaultPort: 514, Handler: RshHandler, UsernameOnly: true,
 		VulnChecks: []VulnCheck{
 			{Name: "no-auth", Handler: RshHandler, Creds: []Credential{
 				{Username: "root", Password: ""},
@@ -339,7 +339,7 @@ var Modules = map[string]Module{
 	},
 	"smtp-enum": {
 		Help:        "SMTP user enumeration via VRFY/RCPT (port 25)",
-		DefaultPort: 25, Handler: SMTPEnumHandler, EnumOnly: true,
+		DefaultPort: 25, Handler: SMTPEnumHandler, UsernameOnly: true,
 	},
 	"snmp": {
 		Help:        "SNMP v1/v2c community string module (port 161 UDP)",
@@ -381,8 +381,8 @@ var Modules = map[string]Module{
 		DefaultPort: 22, Handler: SSHKeyHandler, DefaultUsername: "root", DefaultPassword: "/path/to/key",
 	},
 	"svn": {
-		Help:        "Subversion HTTP/WebDAV module (port 3690)",
-		DefaultPort: 3690, Handler: SVNHandler, DefaultUsername: "admin", DefaultPassword: "admin",
+		Help:        "Subversion HTTP/WebDAV module (port 80 / 443 TLS)",
+		DefaultPort: 80, Handler: SVNHandler, DefaultUsername: "admin", DefaultPassword: "admin",
 		VulnChecks: []VulnCheck{
 			{Name: "anonymous-access", Handler: SVNNoAuthHandler, Creds: []Credential{{}}},
 		},
@@ -478,12 +478,13 @@ type Module struct {
 	VulnChecks      []VulnCheck
 	DefaultCreds    []Credential
 
-	// EnumOnly marks a module that identifies accounts instead of validating
-	// passwords: the credential's password field is ignored. The scanner
-	// collapses the password list to a single entry so each account is probed
-	// once rather than once per password, and never reports the result as a
-	// recovered credential.
-	EnumOnly bool
+	// UsernameOnly marks a module that is given an account and no password:
+	// one that tells whether an account exists, or whether a host trusts it.
+	// The credential's password field is ignored. The scanner collapses the
+	// password list to a single empty entry, so each account is tried once
+	// rather than once per password, the command line does not ask for
+	// --password, and the reachability probe asks about a made-up account.
+	UsernameOnly bool
 
 	// PasswordOnly marks a module whose protocol has no user names, such as a
 	// VNC password or an SNMP community string: the credential's username is
@@ -500,7 +501,7 @@ type Module struct {
 // ProbesDefaultCreds reports whether the reachability probe may submit this
 // module's default credentials.
 func (m Module) ProbesDefaultCreds() bool {
-	return !m.EnumOnly && !m.SkipDefaultCredProbe
+	return !m.UsernameOnly && !m.SkipDefaultCredProbe
 }
 
 // Target is a struct for each bruteforce target

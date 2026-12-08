@@ -27,7 +27,7 @@ type credentialLists struct {
 type allModeCredentials struct {
 	plain        credentialLists
 	sshKeys      []string // -p read as key files, for sshkey
-	enumeration  credentialLists
+	usernameOnly credentialLists
 	passwordOnly credentialLists
 }
 
@@ -40,8 +40,8 @@ func collapsedFor(opts Options, kind modules.Module) credentialLists {
 
 func (c allModeCredentials) forModule(command string, module *modules.Module) credentialLists {
 	switch {
-	case module.EnumOnly:
-		return c.enumeration
+	case module.UsernameOnly:
+		return c.usernameOnly
 	case module.PasswordOnly:
 		return c.passwordOnly
 	case command == "sshkey":
@@ -133,7 +133,7 @@ func (s *Scanner) runAllMode(ctx context.Context, source string, targets []parse
 	credentials := allModeCredentials{
 		plain:        credentialLists{s.Opts.UsernameList, s.Opts.PasswordList, s.Opts.ComboList},
 		sshKeys:      s.sshKeyList(),
-		enumeration:  collapsedFor(*s.Opts, modules.Module{EnumOnly: true}),
+		usernameOnly: collapsedFor(*s.Opts, modules.Module{UsernameOnly: true}),
 		passwordOnly: collapsedFor(*s.Opts, modules.Module{PasswordOnly: true}),
 	}
 
@@ -262,9 +262,9 @@ func (s *Scanner) processHost(ctx context.Context, services []hostService, crede
 
 // groupByHost groups parsed targets by host IP/hostname, resolving DNS,
 // and returns a slice of host groups (each group = all services on that host).
-// It deduplicates same-module targets per host (keeps higher port) and
-// expands SSH to include its embedded-key and sshhole checks when --defaults
-// is set.
+// It deduplicates same-module targets per host (keeps higher port) and, when
+// --defaults is set, gives every SSH service an sshkey entry as well, so the
+// embedded known-bad keys are tried against it.
 func (s *Scanner) groupByHost(targets []parser.Target) [][]hostService {
 	type hostKey string
 	hostMap := make(map[hostKey][]hostService)
@@ -314,7 +314,6 @@ func (s *Scanner) groupByHost(targets []parser.Target) [][]hostService {
 	}
 
 	// When --defaults is set, also run the embedded-key check for SSH targets.
-	// ssh-hole is now handled via VulnChecks on the ssh module.
 	if s.Opts.Defaults {
 		for key, services := range hostMap {
 			for _, svc := range services {
