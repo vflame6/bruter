@@ -67,9 +67,8 @@ func IRCNoPasswordHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, t
 
 // newIRCNick returns the nickname for one attempt: a letter and seven more
 // letters or digits, which every server takes. A new one each time, because
-// attempts run side by side and a server lets a nickname in only once. It is
-// a variable so that tests can pin the name.
-var newIRCNick = func() string { return randomName(8) }
+// attempts run side by side and a server lets a nickname in only once.
+func newIRCNick() string { return randomName(8) }
 
 // ircRegister connects, sends the opening lines (the PASS line, if any) and
 // its registration, and reads the server's replies until one of them settles

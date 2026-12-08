@@ -21,9 +21,10 @@ const (
 // over: five seconds unless dbms.security.auth_lock_time says otherwise, and
 // a little more here. An attempt that gets that answer waits and asks again,
 // neo4jLockTries times in all.
-var neo4jLockTime = 5500 * time.Millisecond
-
-const neo4jLockTries = 4
+const (
+	neo4jLockTime  = 5500 * time.Millisecond
+	neo4jLockTries = 4
+)
 
 // Neo4jHandler is an implementation of ModuleHandler for Neo4j Bolt protocol.
 // Uses the official neo4j-go-driver to authenticate (port 7687).

@@ -28,7 +28,7 @@ const (
 
 // telnetQuiet is how long a server may say nothing, after having said
 // something, before it is taken to be waiting for the client.
-var telnetQuiet = 1500 * time.Millisecond
+const telnetQuiet = 1500 * time.Millisecond
 
 // ansiSequence matches the control sequences a shell dresses its prompt in:
 // colours, and the title of the terminal window.
