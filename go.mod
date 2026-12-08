@@ -2,6 +2,16 @@ module github.com/vflame6/bruter
 
 go 1.26.0
 
+// The targets of a credential test are old and carelessly set up as often as
+// not, and the tool has to reach them as they are: with a certificate that
+// has a negative serial number, an RSA key of less than 1024 bits, or a TLS
+// handshake signed over SHA-1. See utils/tls.go.
+godebug (
+	rsa1024min=0
+	tlssha1=1
+	x509negativeserial=1
+)
+
 require (
 	github.com/ClickHouse/clickhouse-go/v2 v2.50.0
 	github.com/alecthomas/kingpin/v2 v2.4.0
