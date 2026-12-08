@@ -35,6 +35,16 @@ db="$(container_addr db)" trust="$(container_addr trust)" pgldap="$(container_ad
 run_bruter postgres -t "$db" -u postgres -p "$PASSWORDS"
 expect_only "[postgres] $db [postgres] [12345678]"
 
+# After a logon that went through, bruter asks the server whether the role
+# was asked for a password at all: a startup with nothing after it. The
+# server is to make no failed logon of that. Of this run it notes one, for
+# the default credential the run opens with.
+failures() { docker logs "$(container_name db)" 2>&1 | grep -c 'FATAL:  password authentication failed' || true; }
+before="$(failures)"
+run_bruter postgres -t "$db" -u postgres -p 12345678
+expect_only "[postgres] $db [postgres] [12345678]"
+expect_same "failed logons the server noted in a run with one wrong password" "$(($(failures) - before))" "1"
+
 # The server looks at the password first and at the rest after. A role that
 # may not log in, and one that may not connect to the database, are turned
 # down with a password that was right, which is what was asked.
@@ -64,8 +74,18 @@ expect_said 'the server has no database "nosuch"'
 # is an answer: the names of the list are turned down, not left untested.
 run_bruter postgres -t "$trust" -u "$USERNAMES" -p "$PASSWORDS"
 expect_only "[postgres] $trust [postgres] [postgres]"
+expect_said "postgres is let in without a password"
 expect_not_said "got no answer"
 
+# Every password of a list would be let in for such a role, each a hit with
+# a password that is not the role's. It is reported once, with the first
+# that was tried, which is the default one the run opens with.
+run_bruter postgres -t "$trust" -u postgres -p "$PASSWORDS"
+expect_only "[postgres] $trust [postgres] [postgres]"
+expect_said "postgres is let in without a password"
+
+# The check says the same of the server in its own words, and nothing of
+# the one that asks.
 run_bruter postgres --vulns -t "$trust,$db"
 expect_hit "[trust-auth] $trust [postgres] []"
 expect_no_hit " $db "

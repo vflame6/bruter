@@ -108,6 +108,12 @@ A plain run opens with the module's default credential, which for `smb`,
 `rdp` and `winrm` is the built-in Administrator: one failed logon on that
 account for every host. `--spray` opens with a name that does not exist.
 
+An account that needs no password at all is reported once, with the password
+that happened to be on trial, and the console says so: a Telnet login or a
+SIP registrar that never asks one, and a PostgreSQL server set to trust its
+clients, which lets a role in with any password. The role's other passwords
+are not sent.
+
 A locked account is the opposite case: the server turns it down before it
 looks at the password, the right one as much as any. MySQL, Oracle, SQL
 Server, Vault, a Windows or Samba logon and a KDC all do. Those passwords are

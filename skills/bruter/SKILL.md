@@ -165,8 +165,9 @@ Four kinds of line need reading with care:
   to connect, a further logon step asked for). The credential is real; the
   account may not log on as it is, or not with this alone.
 - `[+] ... is let in without a password` / `registers without a credential` —
-  the account has no password. It is reported once, with the password that
-  happened to be on trial.
+  the account has no password (Telnet, SIP), or the server asks it for none
+  (PostgreSQL set to trust its clients). It is reported once, with the
+  password that happened to be on trial.
 - `[-] host:port: N credential(s) got no answer and were not tested` at the
   end — those attempts ended in errors twice. They are **not** known to be
   wrong. Rerun with `--resume FILE` (the checkpoint holds only what was

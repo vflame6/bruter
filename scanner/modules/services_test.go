@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -48,6 +49,14 @@ type fakePostgres struct {
 	// before is an ErrorResponse sent in place of the request for a
 	// password; after is one sent in place of the verdict on it.
 	before, after string
+	// asksNoPassword is a server set to trust its clients: the account is
+	// let in without being asked for anything, and any other name is told
+	// that there is no such role.
+	asksNoPassword bool
+	// failsFrom, when set, is the connection from which on the server
+	// answers every startup with an error: 2 fails all but the first.
+	// hangsUpFrom is the same for a server that says nothing and hangs up.
+	failsFrom, hangsUpFrom int
 
 	mu           sync.Mutex
 	openings     []string // "plain", "ssl request", or what else arrived first
@@ -127,10 +136,28 @@ func (f *fakePostgres) serve(raw net.Conn) {
 	}
 	f.mu.Lock()
 	f.lastUser, f.lastDatabase = user, database
+	nth := len(f.openings)
 	f.mu.Unlock()
 
+	if f.hangsUpFrom > 0 && nth >= f.hangsUpFrom {
+		return
+	}
+	if f.failsFrom > 0 && nth >= f.failsFrom {
+		_, _ = conn.Write(pgMessage('E', []byte(pgFailure("53300", "InitProcess", "sorry, too many clients already"))))
+		return
+	}
 	if f.before != "" {
 		_, _ = conn.Write(pgMessage('E', []byte(f.before)))
+		return
+	}
+	if f.asksNoPassword {
+		if user != f.user {
+			_, _ = conn.Write(pgMessage('E', []byte(pgFailure("28000", "InitializeSessionUserId", `role "`+user+`" does not exist`))))
+			return
+		}
+		_, _ = conn.Write(pgMessage('R', []byte{0, 0, 0, 0})) // AuthenticationOk
+		_, _ = conn.Write(pgMessage('Z', []byte{'I'}))        // ReadyForQuery
+		_, _ = io.Copy(io.Discard, conn)
 		return
 	}
 
@@ -223,10 +250,16 @@ func TestPostgresHandlerNegotiatesTLSTheWayPostgresDoes(t *testing.T) {
 				t.Errorf("handler returned (%v, %v), want (%v, nil)", ok, err, tc.want)
 			}
 
+			// A logon that went through is followed by the question whether a
+			// password was asked for at all, on a connection opened the same way.
+			wantOpenings := []string{tc.wantOpening}
+			if tc.want {
+				wantOpenings = append(wantOpenings, tc.wantOpening)
+			}
 			server.mu.Lock()
 			defer server.mu.Unlock()
-			if len(server.openings) != 1 || server.openings[0] != tc.wantOpening {
-				t.Errorf("connection openings = %q, want [%q]", server.openings, tc.wantOpening)
+			if !slices.Equal(server.openings, wantOpenings) {
+				t.Errorf("connection openings = %q, want %q", server.openings, wantOpenings)
 			}
 			if server.lastUser != "alice" || server.lastSecret != submitted {
 				t.Errorf("server was given %q / %q, want %q / %q", server.lastUser, server.lastSecret, "alice", submitted)
@@ -313,6 +346,135 @@ func TestPostgresHandlerReadsTheServersCode(t *testing.T) {
 				t.Errorf("the console is told %q, want nothing", said)
 			case !strings.Contains(said, tc.said):
 				t.Errorf("the console is told %q, want it to hold %q", said, tc.said)
+			}
+		})
+	}
+}
+
+// opened returns how the connections to the server opened, in order.
+func (f *fakePostgres) opened() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.openings)
+}
+
+// TestPostgresHandlerReportsARoleTheServerAsksNoPasswordOnce: a server set to
+// trust its clients lets a role in whatever password comes with it, since it
+// never asks for one. Every password of the list would be a hit, each with a
+// password that is not the role's. The module asks the server, once it has
+// been let in, whether a password is asked of the role at all: a startup
+// with nothing after it, which is what psql opens with. A role that is asked
+// for none is reported once, and the console says what the hit is worth.
+func TestPostgresHandlerReportsARoleTheServerAsksNoPasswordOnce(t *testing.T) {
+	for _, overTLS := range []bool{false, true} {
+		t.Run(map[bool]string{false: "in the clear", true: "inside TLS"}[overTLS], func(t *testing.T) {
+			isolatePostgresClient(t)
+			log := captureLog(t)
+			server := &fakePostgres{t: t, user: "alice", asksNoPassword: true, certificate: newFakeNLA(t).certificate}
+			target := startServer(t, server.serve)
+			target.Encryption = overTLS
+			opening := map[bool]string{false: "plain", true: "ssl request"}[overTLS]
+
+			if got := outcomeOf(attempt(t, PostgresHandler, target, "alice", "secret")); got != accepted {
+				t.Errorf("the first password: read as %v, want %v", got, accepted)
+			}
+			// The logon, and then the question.
+			if got, want := server.opened(), []string{opening, opening}; !slices.Equal(got, want) {
+				t.Errorf("connections opened %q, want %q", got, want)
+			}
+
+			if got := outcomeOf(attempt(t, PostgresHandler, target, "alice", "another")); got != refused {
+				t.Errorf("the next password: read as %v, want %v", got, refused)
+			}
+			// Nothing more is asked about a role that is known to need none.
+			if got := len(server.opened()); got != 2 {
+				t.Errorf("%d connection(s) after the second password, want the 2 of the first", got)
+			}
+
+			if got := outcomeOf(attempt(t, PostgresHandler, target, "mallory", "secret")); got != refused {
+				t.Errorf("a role the server does not have: read as %v, want %v", got, refused)
+			}
+			if got := strings.Count(log.String(), "alice is let in without a password"); got != 1 {
+				t.Errorf("the console says so %d time(s), want once: %q", got, log)
+			}
+		})
+	}
+}
+
+// TestPostgresTrustHandlerAsksWhetherAPasswordIsWanted: the check reports a
+// server that lets a role in without asking it for anything. It finds out
+// with the startup of a session alone, and sends no password, so that it
+// holds as well in a run that has reported the role already.
+func TestPostgresTrustHandlerAsksWhetherAPasswordIsWanted(t *testing.T) {
+	cases := []struct {
+		name   string
+		server *fakePostgres
+		role   string
+		want   outcome
+	}{
+		{"a server that trusts its clients", &fakePostgres{user: "alice", asksNoPassword: true}, "alice", accepted},
+		{"the same, for a role it does not have", &fakePostgres{user: "alice", asksNoPassword: true}, "mallory", refused},
+		{"a server that asks for a password", &fakePostgres{user: "alice", password: "Autumn2026!"}, "alice", refused},
+		{"a server that turns the client down", &fakePostgres{user: "alice", before: pgFailure("28000", "ClientAuthentication", "no pg_hba.conf entry for host")}, "alice", refused},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			isolatePostgresClient(t)
+			tc.server.t = t
+			target := startServer(t, tc.server.serve)
+			// The role has been reported in this run; the check is not the
+			// module's handler and does not go by that.
+			target.SetExtra(pgNoPasswordKey+tc.role, "yes")
+
+			// The handler the module's trust-auth check is registered with.
+			check := Modules["postgres"].VulnChecks[0]
+			if check.Name != "trust-auth" {
+				t.Fatalf("the first check of the postgres module is %q, want trust-auth", check.Name)
+			}
+			if got := outcomeOf(attempt(t, check.Handler, target, tc.role, "")); got != tc.want {
+				t.Errorf("read as %v, want %v", got, tc.want)
+			}
+			tc.server.mu.Lock()
+			defer tc.server.mu.Unlock()
+			if len(tc.server.openings) != 1 || tc.server.lastSecret != "" {
+				t.Errorf("%d connection(s), and the password %q sent, want one connection and no password", len(tc.server.openings), tc.server.lastSecret)
+			}
+		})
+	}
+}
+
+// TestPostgresHandlerAsksOnlyAfterALogonAndTakesNoAnswerForAPassword: on a
+// server that asks for passwords the question changes nothing, and neither
+// does a server that will not answer it: the logon went through.
+func TestPostgresHandlerAsksOnlyAfterALogonAndTakesNoAnswerForAPassword(t *testing.T) {
+	cases := []struct {
+		name        string
+		failsFrom   int
+		hangsUpFrom int
+		password    string
+		want        outcome
+		opened      int
+	}{
+		{"right password", 0, 0, "Autumn2026!", accepted, 2},
+		{"right password, and an error for the question", 2, 0, "Autumn2026!", accepted, 2},
+		{"right password, and the question hung up on", 0, 2, "Autumn2026!", accepted, 2},
+		{"wrong password", 0, 0, "Winter2026!", refused, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			isolatePostgresClient(t)
+			log := captureLog(t)
+			server := &fakePostgres{t: t, user: "alice", password: "Autumn2026!", failsFrom: tc.failsFrom, hangsUpFrom: tc.hangsUpFrom}
+			target := startServer(t, server.serve)
+
+			if got := outcomeOf(attempt(t, PostgresHandler, target, "alice", tc.password)); got != tc.want {
+				t.Errorf("read as %v, want %v", got, tc.want)
+			}
+			if got := len(server.opened()); got != tc.opened {
+				t.Errorf("%d connection(s), want %d", got, tc.opened)
+			}
+			if log.Len() != 0 {
+				t.Errorf("the console says %q, want nothing", log)
 			}
 		})
 	}

@@ -2,8 +2,11 @@ package modules
 
 import (
 	"context"
+	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -35,6 +38,13 @@ var pgPasswordMethods = []string{"LDAP", "PAM", "RADIUS", "BSD"}
 // PostgresHandler is an implementation of ModuleHandler for PostgreSQL service.
 // The logon is to the database --database names, and to "postgres" without.
 func PostgresHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
+	// A role the server asks for no password was reported when that came
+	// out. Its other passwords have nothing to add, and would each be let in
+	// as well.
+	if _, known := target.GetExtra(pgNoPasswordKey + credential.Username); known {
+		return false, nil
+	}
+
 	// PostgreSQL starts TLS from inside its own protocol: the client asks in
 	// plaintext and the handshake follows the server's answer. The connection
 	// is therefore always dialled plain, and lib/pq upgrades it when sslmode
@@ -88,8 +98,28 @@ func PostgresHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeou
 
 	// connected and authenticated
 	_ = conn.Close()
+
+	// By this password, or by none: a server set to trust its clients asks
+	// for no password and lets the role in with any. The driver does not say
+	// which it was, so the server is asked.
+	wants, err := postgresStartup(ctx, dialer, timeout, target, credential.Username, cfg.Database)
+	if err != nil {
+		logger.Debugf("postgres %s: %s is in; whether a password was asked of it could not be found out: %v", target.Addr(), credential.Username, err)
+	}
+	if wants != pgWantsNothing {
+		// The logon went through, which is what there is to report.
+		return true, nil
+	}
+	if !target.FirstTime(pgNoPasswordKey + credential.Username) {
+		return false, nil
+	}
+	logger.Successf("postgres %s: %s is let in without a password (the server trusts this client, as pg_hba.conf has it); the password reported with it is the one that was on trial", target.Addr(), credential.Username)
 	return true, nil
 }
+
+// pgNoPasswordKey, with a role's name after it, marks on a target a role
+// that the server lets in without asking for a password.
+const pgNoPasswordKey = "postgres_no_password/"
 
 // postgresVerdict reads a logon that failed. The server looks at the
 // password first and at everything else after: whether the role may log in,
@@ -156,4 +186,93 @@ func postgresVerdict(err error, target *Target, role, database string) (bool, er
 		}
 	}
 	return false, err
+}
+
+// PostgresTrustHandler is the trust-auth check: it reports a server that lets
+// the role in without asking it for a password, as "trust" in pg_hba.conf has
+// it. It asks with the startup of a session alone and sends no password.
+func PostgresTrustHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
+	database := pgDefaultDatabase
+	if named, _ := target.GetExtra(TargetDatabaseKey); named != "" {
+		database = named
+	}
+	wants, err := postgresStartup(ctx, dialer, timeout, target, credential.Username, database)
+	if err != nil {
+		return false, err
+	}
+	return wants == pgWantsNothing, nil
+}
+
+// What a server wants of a role that has sent the startup of a session. The
+// zero value is "not known", so that an answer that never came is not read
+// as a server that wants nothing.
+type pgWants int
+
+const (
+	pgWantsNothing pgWants = iota + 1 // the role is in
+	pgWantsProof                      // a password, or a logon of another kind
+	pgTurnsDown                       // neither: an error, such as "no such role"
+)
+
+// postgresStartup sends the startup message of a session for the role and
+// reports what the server wants next. From a role it trusts it wants
+// nothing. No password is sent: a client that leaves when it is asked for
+// one is what psql is before it prompts, and the server makes no note of it.
+func postgresStartup(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, role, database string) (pgWants, error) {
+	conn, err := dialer.DialContext(ctx, "tcp", target.Addr())
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+
+	if target.Encryption {
+		// TLS is asked for inside the protocol: SSLRequest, and one byte back.
+		if _, err := conn.Write([]byte{0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f}); err != nil {
+			return 0, err
+		}
+		answer := make([]byte, 1)
+		if _, err := io.ReadFull(conn, answer); err != nil {
+			return 0, err
+		}
+		if answer[0] != 'S' {
+			return 0, fmt.Errorf("postgres: the server does not take TLS (answered %q)", answer)
+		}
+		secured := tls.Client(conn, utils.GetTLSConfig())
+		if err := secured.HandshakeContext(ctx); err != nil {
+			return 0, err
+		}
+		conn = secured
+	}
+
+	// StartupMessage: protocol 3.0, then names and values, each ended by a
+	// zero byte, and one more to end the list.
+	body := []byte{0, 3, 0, 0}
+	for _, field := range []string{"user", role, "database", database} {
+		body = append(append(body, field...), 0)
+	}
+	body = append(body, 0)
+	if _, err := conn.Write(append(binary.BigEndian.AppendUint32(nil, uint32(len(body)+4)), body...)); err != nil {
+		return 0, err
+	}
+
+	// The answer: a message type, a length, and for an authentication
+	// message ('R') what the server wants. 0 is "nothing more", which to a
+	// client that has sent nothing means that nothing was wanted.
+	header := make([]byte, 9)
+	if _, err := io.ReadFull(conn, header); err != nil {
+		return 0, err
+	}
+	switch {
+	case header[0] == 'E':
+		return pgTurnsDown, nil
+	case header[0] != 'R':
+		return 0, fmt.Errorf("postgres: the server answered the startup with a message of type %q", header[0])
+	case binary.BigEndian.Uint32(header[5:]) != 0:
+		return pgWantsProof, nil
+	}
+
+	// In, then: leave as a client does (Terminate).
+	_, _ = conn.Write([]byte{'X', 0, 0, 0, 4})
+	return pgWantsNothing, nil
 }

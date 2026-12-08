@@ -239,7 +239,7 @@ var Modules = map[string]Module{
 		Help:        "PostgreSQL module (port 5432)",
 		DefaultPort: 5432, Handler: PostgresHandler, DefaultUsername: "postgres", DefaultPassword: "postgres",
 		VulnChecks: []VulnCheck{
-			{Name: "trust-auth", Handler: PostgresHandler, Creds: []Credential{
+			{Name: "trust-auth", Handler: PostgresTrustHandler, Creds: []Credential{
 				{Username: "postgres", Password: ""},
 			}},
 		},
