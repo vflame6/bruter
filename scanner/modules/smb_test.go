@@ -317,6 +317,10 @@ func TestSMBNullSessionHandlerCountsAnySession(t *testing.T) {
 		{"a server that logs the guest on as nobody", func(f *fakeSMB) { f.guestIsAnonymous = true }, "Guest", true},
 		{"a server that refuses the guest", func(f *fakeSMB) {}, "Guest", false},
 		{"a server that denies the guest access", func(f *fakeSMB) { f.refusal = 0xC0000022 }, "Guest", false},
+		// A domain controller as it comes: Guest is disabled, and its empty
+		// password is right. That makes a credential, and no session.
+		{"a server whose guest account is disabled", func(f *fakeSMB) { f.refusal = 0xC0000072 }, "Guest", false},
+		{"a server whose guest account is locked out", func(f *fakeSMB) { f.refusal = 0xC0000234 }, "Guest", false},
 	}
 
 	for _, tc := range cases {

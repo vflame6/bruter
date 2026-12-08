@@ -52,10 +52,19 @@ func SMBHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout tim
 // The library cannot log on without a user name, so the check is made as the
 // guest account.
 func SMBNullSessionHandler(ctx context.Context, dialer *utils.ProxyAwareDialer, timeout time.Duration, target *Target, credential *Credential) (bool, error) {
-	if _, err := smbLogon(ctx, dialer, timeout, target, credential, false); err != nil {
-		return smbRefusal(err, target.Addr(), credential.Username)
+	_, err := smbLogon(ctx, dialer, timeout, target, credential, false)
+	if err == nil {
+		return true, nil
 	}
-	return true, nil
+
+	// A status, whatever it says of the guest account, is no session, which
+	// is all the check asks about. A domain controller answers that Guest is
+	// disabled: its empty password was right, and nobody got in with it.
+	var refusal *smb2.ResponseError
+	if err == os.ErrPermission || errors.As(err, &refusal) { //nolint:errorlint // see smbRefusal
+		return false, nil
+	}
+	return false, err
 }
 
 // smbLogon negotiates and sets up a session with the credential. It returns
